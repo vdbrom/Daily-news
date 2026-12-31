@@ -1,0 +1,1421 @@
+# ==============================================================================
+# Daily Paywall-Free News Briefing Builder (GitHub Actions -> GitHub Pages)
+# ==============================================================================
+# Scrapes all 10 UK & international paywall-free topics in parallel, groups
+# matching stories with TF-IDF (no AI hallucinations), and builds a fast,
+# self-contained interactive webpage at site/index.html.
+# ==============================================================================
+
+import calendar
+import concurrent.futures
+import html
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from zoneinfo import ZoneInfo
+
+import feedparser
+import requests
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+# ==============================================================================
+# 1. CONFIGURATION & YOUR 10 DEFAULT TOPICS
+# ==============================================================================
+
+UK_TZ = ZoneInfo("Europe/London")
+DEFAULT_LOOKBACK_HOURS = 48
+FETCH_TIMEOUT_SEC = 12
+MAX_ITEMS_PER_FEED = 35
+MAX_WORKERS = 12
+USER_AGENT = "DailyNewsBriefingBot/1.0 (Personal UK RSS Reader)"
+OUTPUT_DIR = Path("site")
+
+# Lower priority number = calmer straight-news outlet preferred for card titles.
+# min_lookback_hours keeps lower-frequency topics (local, positive, education,
+# League Two, defence) richly populated every morning.
+DEFAULT_TOPICS = {
+    "UK": [
+        {"name": "BBC News", "priority": 1, "url": "https://feeds.bbci.co.uk/news/uk/rss.xml"},
+        {"name": "The Guardian", "priority": 2, "url": "https://www.theguardian.com/uk-news/rss"},
+        {"name": "Sky News", "priority": 3, "url": "https://feeds.skynews.com/feeds/rss/uk.xml"},
+        {"name": "Channel 4 News", "priority": 2, "url": "https://www.channel4.com/news/feed"},
+    ],
+    "Westmorland & Furness": [
+        {
+            "name": "BBC Cumbria",
+            "priority": 1,
+            "min_lookback_hours": 168,
+            "url": "https://feeds.bbci.co.uk/news/england/cumbria/rss.xml",
+        },
+        {
+            "name": "Cumbria Crack",
+            "priority": 2,
+            "min_lookback_hours": 168,
+            "url": "https://cumbriacrack.com/feed/",
+        },
+        {
+            "name": "Local Free Search",
+            "priority": 3,
+            "min_lookback_hours": 168,
+            "is_gnews": True,
+            "url": (
+                "https://news.google.com/rss/search?"
+                "q=(%22Westmorland+and+Furness%22+OR+Kendal+OR+%22Barrow-in-Furness%22+"
+                "OR+Ulverston+OR+Penrith+OR+Windermere+OR+Ambleside+OR+%22Grange-over-Sands%22+"
+                "OR+Appleby)+when:7d+"
+                "(site:bbc.co.uk+OR+site:cumbriacrack.com+OR+site:itv.com+OR+"
+                "site:theguardian.com+OR+site:westmorlandandfurness.gov.uk)"
+                "&hl=en-GB&gl=GB&ceid=GB:en"
+            ),
+        },
+    ],
+    "Positive News": [
+        {
+            "name": "Positive News",
+            "priority": 1,
+            "min_lookback_hours": 240,
+            "url": "https://www.positive.news/feed/",
+        },
+        {
+            "name": "Reasons to be Cheerful",
+            "priority": 1,
+            "min_lookback_hours": 240,
+            "url": "https://reasonstobecheerful.world/feed/",
+        },
+        {
+            "name": "Good News Network",
+            "priority": 2,
+            "min_lookback_hours": 168,
+            "url": "https://www.goodnewsnetwork.org/feed/",
+        },
+        {
+            "name": "Good Good Good",
+            "priority": 2,
+            "min_lookback_hours": 168,
+            "url": "https://www.goodgoodgood.co/articles/rss.xml",
+        },
+        {
+            "name": "The Optimist Daily",
+            "priority": 3,
+            "min_lookback_hours": 168,
+            "url": "https://www.optimistdaily.com/feed/",
+        },
+        {
+            "name": "GoodNews.eu",
+            "priority": 3,
+            "min_lookback_hours": 168,
+            "url": "https://goodnews.eu/en/feed/",
+        },
+    ],
+    "F1": [
+        {
+            "name": "BBC Sport F1",
+            "priority": 1,
+            "min_lookback_hours": 120,
+            "url": "https://feeds.bbci.co.uk/sport/formula1/rss.xml",
+        },
+        {
+            "name": "The Guardian F1",
+            "priority": 2,
+            "min_lookback_hours": 120,
+            "url": "https://www.theguardian.com/sport/formulaone/rss",
+        },
+        {
+            "name": "Formula1.com",
+            "priority": 2,
+            "min_lookback_hours": 120,
+            "url": "https://www.formula1.com/en/latest/all.xml",
+        },
+        {
+            "name": "UK Free F1 Search",
+            "priority": 3,
+            "min_lookback_hours": 120,
+            "is_gnews": True,
+            "url": (
+                "https://news.google.com/rss/search?"
+                "q=(%22Formula+1%22+OR+F1)+when:4d+"
+                "(site:bbc.co.uk/sport+OR+site:theguardian.com+OR+site:skysports.com+OR+site:formula1.com)"
+                "&hl=en-GB&gl=GB&ceid=GB:en"
+            ),
+        },
+    ],
+    "League Two": [
+        {
+            "name": "BBC Sport League Two",
+            "priority": 1,
+            "min_lookback_hours": 168,
+            "url": "https://feeds.bbci.co.uk/sport/football/league-two/rss.xml",
+        },
+        {
+            "name": "The Guardian League Two",
+            "priority": 2,
+            "min_lookback_hours": 168,
+            "url": "https://www.theguardian.com/football/leaguetwofootball/rss",
+        },
+        {
+            "name": "UK Free League Two Search",
+            "priority": 3,
+            "min_lookback_hours": 168,
+            "is_gnews": True,
+            "url": (
+                "https://news.google.com/rss/search?"
+                "q=(%22League+Two%22+OR+%22EFL+League+Two%22)+football+when:7d+"
+                "(site:bbc.co.uk/sport+OR+site:theguardian.com+OR+site:skysports.com+OR+site:efl.com)"
+                "&hl=en-GB&gl=GB&ceid=GB:en"
+            ),
+        },
+    ],
+    "Science & Tech": [
+        {"name": "BBC Tech", "priority": 1, "url": "https://feeds.bbci.co.uk/news/technology/rss.xml"},
+        {"name": "BBC Science", "priority": 1, "url": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"},
+        {"name": "The Guardian Tech", "priority": 2, "url": "https://www.theguardian.com/uk/technology/rss"},
+        {"name": "The Guardian Science", "priority": 2, "url": "https://www.theguardian.com/science/rss"},
+        {"name": "Ars Technica", "priority": 2, "url": "https://feeds.arstechnica.com/arstechnica/index"},
+    ],
+    "Education": [
+        {
+            "name": "BBC Education",
+            "priority": 1,
+            "min_lookback_hours": 120,
+            "url": "https://feeds.bbci.co.uk/news/education/rss.xml",
+        },
+        {
+            "name": "Schools Week",
+            "priority": 1,
+            "min_lookback_hours": 168,
+            "url": "https://schoolsweek.co.uk/feed/",
+        },
+        {
+            "name": "The Guardian Education",
+            "priority": 2,
+            "min_lookback_hours": 120,
+            "url": "https://www.theguardian.com/education/rss",
+        },
+        {
+            "name": "GOV.UK Education",
+            "priority": 2,
+            "min_lookback_hours": 168,
+            "url": "https://www.gov.uk/government/organisations/department-for-education.atom",
+        },
+    ],
+    "World Events": [
+        {"name": "BBC World", "priority": 1, "url": "https://feeds.bbci.co.uk/news/world/rss.xml"},
+        {
+            "name": "AP News",
+            "priority": 1,
+            "is_gnews": True,
+            "url": "https://news.google.com/rss/search?q=site:apnews.com+when:2d&hl=en-GB&gl=GB&ceid=GB:en",
+        },
+        {"name": "The Guardian World", "priority": 2, "url": "https://www.theguardian.com/world/rss"},
+        {"name": "France 24", "priority": 3, "url": "https://www.france24.com/en/rss"},
+        {"name": "Al Jazeera", "priority": 3, "url": "https://www.aljazeera.com/xml/rss/all.xml"},
+        {"name": "DW English", "priority": 3, "url": "https://rss.dw.com/xml/rss-en-all"},
+    ],
+    "UK Defence": [
+        {
+            "name": "UK Defence Journal",
+            "priority": 1,
+            "min_lookback_hours": 120,
+            "url": "https://ukdefencejournal.org.uk/feed/",
+        },
+        {
+            "name": "Navy Lookout",
+            "priority": 1,
+            "min_lookback_hours": 168,
+            "url": "https://www.navylookout.com/feed/",
+        },
+        {
+            "name": "GOV.UK MoD",
+            "priority": 2,
+            "min_lookback_hours": 168,
+            "url": "https://www.gov.uk/government/organisations/ministry-of-defence.atom",
+        },
+        {
+            "name": "UK Defence Free Search",
+            "priority": 2,
+            "min_lookback_hours": 120,
+            "is_gnews": True,
+            "url": (
+                "https://news.google.com/rss/search?"
+                "q=(%22Royal+Navy%22+OR+%22British+Army%22+OR+%22Royal+Air+Force%22+"
+                "OR+%22Ministry+of+Defence%22+OR+%22UK+defence%22)+when:5d+"
+                "(site:bbc.co.uk+OR+site:theguardian.com+OR+site:news.sky.com+OR+site:ukdefencejournal.org.uk)"
+                "&hl=en-GB&gl=GB&ceid=GB:en"
+            ),
+        },
+    ],
+    "World Defence": [
+        {
+            "name": "Breaking Defense",
+            "priority": 1,
+            "min_lookback_hours": 120,
+            "url": "https://breakingdefense.com/feed/",
+        },
+        {
+            "name": "Defense One",
+            "priority": 2,
+            "min_lookback_hours": 120,
+            "url": "https://www.defenseone.com/rss/all/",
+        },
+        {
+            "name": "Defence Blog",
+            "priority": 3,
+            "min_lookback_hours": 120,
+            "url": "https://defence-blog.com/feed/",
+        },
+        {
+            "name": "The Guardian Defence",
+            "priority": 2,
+            "min_lookback_hours": 120,
+            "url": "https://www.theguardian.com/uk/defence/rss",
+        },
+        {
+            "name": "World Defence Free Search",
+            "priority": 2,
+            "min_lookback_hours": 120,
+            "is_gnews": True,
+            "url": (
+                "https://news.google.com/rss/search?"
+                "q=(NATO+OR+military+OR+defence+OR+defense)+when:4d+"
+                "(site:apnews.com+OR+site:bbc.co.uk+OR+site:theguardian.com+OR+"
+                "site:aljazeera.com+OR+site:france24.com)"
+                "&hl=en-GB&gl=GB&ceid=GB:en"
+            ),
+        },
+    ],
+}
+
+ALLOWED_ACRONYMS = {
+    "NATO", "OPEC", "NASA", "UEFA", "FIFA", "OFCOM", "FTSE", "NHS", "BBC",
+    "ITV", "GDPR", "EFL", "MOD", "RAF", "AWE", "STEM", "GCSE", "OFSTED",
+    "AUKUS", "UNHCR", "WHO", "COP", "AI", "UK", "US", "EU", "UN", "F1",
+}
+
+# ==============================================================================
+# 2. TEXT CLEANING, ANTI-CLICKBAIT & URL HELPERS
+# ==============================================================================
+
+TAG_RE = re.compile(r"<[^>]+>")
+WS_RE = re.compile(r"\s+")
+CAPS_RE = re.compile(r"\b[A-Z]{4,}\b")
+
+
+def clean_html_text(raw: str) -> str:
+    if not raw:
+        return ""
+    text = TAG_RE.sub(" ", str(raw))
+    text = html.unescape(text)
+    return WS_RE.sub(" ", text).strip()
+
+
+def clean_summary(raw: str, title: str = "") -> str:
+    text = clean_html_text(raw)
+    text = re.sub(r"\s*(Continue reading|Read more)\.{0,3}\s*$", "", text, flags=re.I).strip()
+    if not text or (title and text.lower() == title.lower()):
+        return ""
+    if len(text) > 300:
+        cut = text[:300]
+        last_space = cut.rfind(" ")
+        text = cut[: last_space if last_space > 220 else 300].rstrip(" ,;:-") + "…"
+    return text
+
+
+def safe_url(raw: str) -> str:
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(str(raw).strip())
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return parsed.geturl()
+    except Exception:
+        pass
+    return ""
+
+
+def canonicalize_url(raw: str) -> str:
+    try:
+        parsed = urlparse(raw)
+        kept = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+            if not k.lower().startswith(("utm_", "at_", "fbclid", "gclid", "ocid", "ref"))
+        ]
+        host = parsed.netloc.lower().removeprefix("www.")
+        path = parsed.path.rstrip("/")
+        return urlunparse(("", host, path, "", urlencode(kept), ""))
+    except Exception:
+        return raw
+
+
+def clickbait_penalty(title: str) -> int:
+    low = title.lower().strip()
+    score = 0
+    if re.match(
+        r"^(here'?s|why |how |what |this is |watch:|revealed:|explained:|look:|shock:)",
+        low,
+    ):
+        score += 2
+    if re.search(
+        r"(you need to know|everything we know|won'?t believe|what we know so far|"
+        r"\bslams\b|\bblasts\b|\berupts\b|\bmeltdown\b|\bdestroys\b|\bfury\b|\bshocks?\b)",
+        low,
+    ):
+        score += 2
+    if low.endswith("?"):
+        score += 1
+    if "!" in low:
+        score += 2
+    caps = [w for w in CAPS_RE.findall(title) if w not in ALLOWED_ACRONYMS]
+    if len(caps) >= 2:
+        score += 2
+    return score
+
+
+def make_story_id(lead_url: str, title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:64]
+    canon = canonicalize_url(lead_url)
+    return f"{slug}::{canon}" if slug else canon
+
+
+# ==============================================================================
+# 3. PARALLEL FEED FETCHING & TF-IDF CLUSTERING
+# ==============================================================================
+
+
+def fetch_single_feed(feed_cfg: dict) -> tuple[list[dict], dict]:
+    topic = feed_cfg["topic"]
+    name = feed_cfg["name"]
+    url = feed_cfg["url"]
+    is_gnews = bool(feed_cfg.get("is_gnews")) or ("news.google.com" in url)
+    effective_hours = max(DEFAULT_LOOKBACK_HOURS, int(feed_cfg.get("min_lookback_hours", 0)))
+    now_ts = time.time()
+    cutoff_ts = now_ts - effective_hours * 3600
+
+    try:
+        resp = requests.get(
+            url,
+            timeout=FETCH_TIMEOUT_SEC,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9",
+            },
+        )
+        resp.raise_for_status()
+        parsed = feedparser.parse(resp.content)
+        entries = parsed.entries or []
+
+        articles = []
+        for entry in entries:
+            raw_title = clean_html_text(entry.get("title", ""))
+            if not raw_title:
+                continue
+
+            source_name = name
+            title = raw_title
+            if is_gnews and " - " in raw_title:
+                left, right = raw_title.rsplit(" - ", 1)
+                if 2 <= len(right) <= 45:
+                    title = left.strip()
+                    source_name = right.strip()
+
+            link = safe_url(entry.get("link", ""))
+            if not link:
+                continue
+
+            ts = None
+            t_struct = entry.get("published_parsed") or entry.get("updated_parsed")
+            if t_struct:
+                try:
+                    ts = float(calendar.timegm(t_struct))
+                except Exception:
+                    ts = None
+
+            if ts is not None:
+                if ts < cutoff_ts:
+                    continue
+                if ts > now_ts + 7200:
+                    ts = now_ts
+
+            summary = ""
+            if not is_gnews:
+                raw_desc = (
+                    entry.get("summary")
+                    or entry.get("description")
+                    or (
+                        entry.get("content", [{}])[0].get("value", "")
+                        if entry.get("content")
+                        else ""
+                    )
+                )
+                summary = clean_summary(raw_desc, title=title)
+
+            articles.append(
+                {
+                    "title": title,
+                    "url": link,
+                    "canon_url": canonicalize_url(link),
+                    "summary": summary,
+                    "source": source_name,
+                    "topic": topic,
+                    "priority": int(feed_cfg.get("priority", 2)),
+                    "penalty": clickbait_penalty(title),
+                    "published_ts": ts,
+                }
+            )
+
+        articles.sort(key=lambda a: a["published_ts"] or 0, reverse=True)
+        articles = articles[:MAX_ITEMS_PER_FEED]
+        return articles, {"name": name, "topic": topic, "ok": True, "count": len(articles)}
+
+    except Exception as exc:
+        return [], {
+            "name": name,
+            "topic": topic,
+            "ok": False,
+            "count": 0,
+            "error": str(exc)[:100],
+        }
+
+
+def cluster_articles_tfidf(articles: list[dict], threshold: float = 0.34) -> list[dict]:
+    if not articles:
+        return []
+
+    deduped = {}
+    for art in articles:
+        key = art["canon_url"]
+        if key not in deduped:
+            item = dict(art)
+            item["topics"] = [art["topic"]]
+            deduped[key] = item
+        else:
+            prev = deduped[key]
+            if art["topic"] not in prev["topics"]:
+                prev["topics"].append(art["topic"])
+            if art["priority"] < prev["priority"]:
+                prev["priority"] = art["priority"]
+            if not prev["summary"] and art["summary"]:
+                prev["summary"] = art["summary"]
+
+    unique_articles = list(deduped.values())
+    unique_articles.sort(
+        key=lambda a: (a["penalty"], a["priority"], -(a["published_ts"] or 0))
+    )
+
+    groups: list[list[dict]] = []
+    if len(unique_articles) == 1:
+        groups = [unique_articles]
+    else:
+        try:
+            vectorizer = TfidfVectorizer(
+                stop_words="english",
+                ngram_range=(1, 2),
+                min_df=1,
+                sublinear_tf=True,
+                token_pattern=r"(?u)\b[a-zA-Z0-9]{2,}\b",
+            )
+            matrix = vectorizer.fit_transform([a["title"] for a in unique_articles])
+            sim_matrix = cosine_similarity(matrix)
+
+            seed_indices: list[int] = []
+            for idx, art in enumerate(unique_articles):
+                best_g = -1
+                best_sim = threshold
+                for g_i, seed_idx in enumerate(seed_indices):
+                    sim = float(sim_matrix[idx, seed_idx])
+                    if sim >= best_sim:
+                        best_sim = sim
+                        best_g = g_i
+                if best_g >= 0:
+                    groups[best_g].append(art)
+                else:
+                    seed_indices.append(idx)
+                    groups.append([art])
+        except Exception:
+            groups = [[a] for a in unique_articles]
+
+    clusters = []
+    for grp in groups:
+        grp.sort(
+            key=lambda a: (
+                a["penalty"],
+                a["priority"],
+                0 if a["summary"] else 1,
+                -(a["published_ts"] or 0),
+            )
+        )
+        lead = grp[0]
+        summary_carrier = next((a for a in grp if a["summary"]), None)
+        unique_sources = list(dict.fromkeys(a["source"] for a in grp))
+        topics = list(dict.fromkeys(t for a in grp for t in a["topics"]))
+        latest_ts = max((a["published_ts"] or 0 for a in grp), default=0) or None
+
+        clusters.append(
+            {
+                "id": make_story_id(lead["url"], lead["title"]),
+                "title": lead["title"],
+                "lead_source": lead["source"],
+                "lead_penalty": lead["penalty"],
+                "summary": summary_carrier["summary"] if summary_carrier else "",
+                "summary_source": summary_carrier["source"] if summary_carrier else "",
+                "primary_topic": topics[0],
+                "topics": topics,
+                "source_count": len(unique_sources),
+                "article_count": len(grp),
+                "latest_ts": latest_ts,
+                "articles": [
+                    {
+                        "title": a["title"],
+                        "url": a["url"],
+                        "canon_url": a["canon_url"],
+                        "source": a["source"],
+                        "topic": a["topic"],
+                        "published_ts": a["published_ts"],
+                    }
+                    for a in grp
+                ],
+            }
+        )
+
+    clusters.sort(
+        key=lambda c: (-c["source_count"], -(c["latest_ts"] or 0), c["lead_penalty"])
+    )
+    return clusters
+
+
+def build_briefing_data() -> dict:
+    feed_list = []
+    for topic, feeds in DEFAULT_TOPICS.items():
+        for f in feeds:
+            entry = dict(f)
+            entry["topic"] = topic
+            feed_list.append(entry)
+
+    all_articles = []
+    statuses = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = [pool.submit(fetch_single_feed, cfg) for cfg in feed_list]
+        for fut in concurrent.futures.as_completed(futures):
+            arts, st = fut.result()
+            all_articles.extend(arts)
+            statuses.append(st)
+
+    clusters = cluster_articles_tfidf(all_articles)
+    failed = [s for s in statuses if not s["ok"]]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    actions_url = f"https://github.com/{repo}/actions/workflows/daily_news.yml" if repo else ""
+
+    return {
+        "generated_at": now_iso,
+        "topic_order": list(DEFAULT_TOPICS.keys()),
+        "actions_url": actions_url,
+        "stats": {
+            "feeds_total": len(statuses),
+            "feeds_ok": len(statuses) - len(failed),
+            "articles_scanned": len(all_articles),
+            "stories_count": len(clusters),
+            "multi_source_count": sum(1 for c in clusters if c["source_count"] >= 2),
+            "failed": failed,
+        },
+        "clusters": clusters,
+    }
+
+
+# ==============================================================================
+# 4. STATIC INTERACTIVE WEB APP TEMPLATE (site/index.html)
+# ==============================================================================
+
+HTML_TEMPLATE = r"""<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Daily Briefing — Paywall-Free UK News</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f5f1;
+      --card: #ffffff;
+      --card-sub: #faf9f6;
+      --text: #1c1b18;
+      --muted: #5c5952;
+      --border: #e1ded6;
+      --accent: #1d4ed8;
+      --accent-soft: #e8eefc;
+      --pill-bg: #efede7;
+      --multi-bg: #e6f4ea;
+      --multi-text: #176037;
+      --save-bg: #fef3c7;
+      --save-text: #92400e;
+      --hero-a: #0f172a;
+      --hero-b: #1e3a8a;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #121210;
+        --card: #1b1b18;
+        --card-sub: #161613;
+        --text: #f0eee8;
+        --muted: #a6a298;
+        --border: #2e2d28;
+        --accent: #60a5fa;
+        --accent-soft: #1e2d4a;
+        --pill-bg: #262520;
+        --multi-bg: #173322;
+        --multi-text: #86efac;
+        --save-bg: #3b2a08;
+        --save-text: #fcd34d;
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 20px 16px 64px;
+    }
+    .hero {
+      background: linear-gradient(135deg, var(--hero-a) 0%, var(--hero-b) 100%);
+      color: #f8fafc;
+      padding: 22px 24px;
+      border-radius: 14px;
+      margin-bottom: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .hero h1 {
+      margin: 0 0 4px;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 1.75rem;
+      letter-spacing: -0.02em;
+    }
+    .hero-sub {
+      font-size: 0.9rem;
+      opacity: 0.88;
+    }
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .hero-btn {
+      display: inline-block;
+      text-decoration: none;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      background: rgba(255, 255, 255, 0.12);
+      color: #ffffff;
+      border-radius: 8px;
+      padding: 8px 13px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .hero-btn:hover { background: rgba(255, 255, 255, 0.22); }
+
+    .view-tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    .view-tab {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .view-tab.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .controls {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .topic-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .pill-btn {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 0.84rem;
+      cursor: pointer;
+    }
+    .pill-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 14px;
+    }
+    .filter-row input[type="search"] {
+      flex: 1;
+      min-width: 200px;
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card);
+      color: var(--text);
+      font-size: 0.92rem;
+    }
+    .chk {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.86rem;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .tool-btn {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tool-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+    .status-bar {
+      font-size: 0.86rem;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    .stories {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    details.card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      transition: opacity 0.15s ease, border-color 0.15s ease;
+    }
+    details.card[open] { border-color: var(--accent); }
+    details.card.is-read { opacity: 0.7; }
+    details.card.is-read .headline { font-weight: 500; }
+
+    summary.card-head {
+      list-style: none;
+      padding: 15px 18px;
+      cursor: pointer;
+    }
+    summary.card-head::-webkit-details-marker { display: none; }
+    .head-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .badge.topic { background: var(--accent-soft); color: var(--accent); }
+    .badge.multi { background: var(--multi-bg); color: var(--multi-text); }
+    .badge.read-tag { opacity: 0.85; }
+
+    .card-actions {
+      display: flex;
+      gap: 6px;
+    }
+    .act-btn {
+      border: 1px solid var(--border);
+      background: var(--card-sub);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 0.77rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .act-btn:hover { border-color: var(--accent); }
+    .act-btn.active-read {
+      background: var(--multi-bg);
+      border-color: var(--multi-text);
+      color: var(--multi-text);
+    }
+    .act-btn.active-save {
+      background: var(--save-bg);
+      border-color: var(--save-text);
+      color: var(--save-text);
+    }
+
+    .headline {
+      margin: 0 0 6px;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 1.16rem;
+      line-height: 1.32;
+      font-weight: 700;
+    }
+    .summary {
+      margin: 0;
+      font-size: 0.94rem;
+      color: var(--muted);
+    }
+    .attr {
+      font-style: italic;
+      font-size: 0.85rem;
+    }
+    .hint {
+      margin-top: 8px;
+      font-size: 0.8rem;
+      color: var(--accent);
+      font-weight: 500;
+    }
+    .sources {
+      border-top: 1px solid var(--border);
+      padding: 12px 18px 14px;
+      background: var(--card-sub);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .src-row {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .src-meta {
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .src-link {
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.95rem;
+      font-weight: 500;
+    }
+    .src-link:hover { color: var(--accent); text-decoration: underline; }
+    .src-link.link-read { opacity: 0.7; }
+    .tick { color: var(--multi-text); margin-left: 6px; font-size: 0.75rem; }
+
+    .saved-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .saved-toolbar-btns {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .empty {
+      background: var(--card);
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--muted);
+    }
+    footer {
+      margin-top: 28px;
+      font-size: 0.8rem;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <div>
+        <h1>Daily Briefing</h1>
+        <div class="hero-sub" id="heroSub">Paywall-free UK news · Verbatim summaries</div>
+      </div>
+      <div class="hero-actions">
+        <button type="button" class="hero-btn" id="downloadHtmlBtn">Download HTML</button>
+        <a class="hero-btn" id="refreshGithubLink" href="#" target="_blank" rel="noopener noreferrer" hidden>Refresh via GitHub ↗</a>
+      </div>
+    </div>
+
+    <div class="view-tabs">
+      <button type="button" class="view-tab active" id="tabBriefing">Daily Briefing</button>
+      <button type="button" class="view-tab" id="tabSaved">Saved for Later (0)</button>
+    </div>
+
+    <section id="briefingSection">
+      <div class="controls">
+        <div class="topic-pills" id="topicPills"></div>
+        <div class="filter-row">
+          <input type="search" id="searchInput" placeholder="Filter headlines, summaries, or outlets…" aria-label="Filter stories" />
+          <label class="chk"><input type="checkbox" id="multiOnly" /> Multi-source only</label>
+          <label class="chk"><input type="checkbox" id="strictCalm" /> Strict anti-clickbait</label>
+          <label class="chk"><input type="checkbox" id="hideRead" /> Hide read</label>
+        </div>
+      </div>
+      <div class="status-bar" id="statusBar"></div>
+      <div class="stories" id="storiesList"></div>
+    </section>
+
+    <section id="savedSection" hidden>
+      <div class="saved-toolbar">
+        <div class="status-bar" id="savedStatus" style="margin:0;"></div>
+        <div class="saved-toolbar-btns">
+          <button type="button" class="tool-btn" id="downloadSavedBtn">Download Saved (HTML)</button>
+          <button type="button" class="tool-btn" id="backupJsonBtn">Backup JSON</button>
+          <button type="button" class="tool-btn" id="restoreJsonBtn">Restore JSON</button>
+          <button type="button" class="tool-btn" id="clearReadBtn">Clear Read Marks</button>
+          <input type="file" id="restoreFileInput" accept=".json,application/json" hidden />
+        </div>
+      </div>
+      <div class="stories" id="savedList"></div>
+    </section>
+
+    <footer id="feedFooter"></footer>
+  </div>
+
+  <script id="briefing-data" type="application/json">__BRIEFING_JSON__</script>
+  <script>
+    const DATA = JSON.parse(document.getElementById("briefing-data").textContent);
+    const STORAGE_KEY = "dnr_github_pages_state_v1";
+
+    function loadUserState() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+        return {
+          readStories: Array.isArray(raw.readStories) ? raw.readStories : [],
+          readUrls: Array.isArray(raw.readUrls) ? raw.readUrls : [],
+          savedStories: raw.savedStories && typeof raw.savedStories === "object" ? raw.savedStories : {},
+        };
+      } catch {
+        return { readStories: [], readUrls: [], savedStories: {} };
+      }
+    }
+
+    function persistUserState(st) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          readStories: st.readStories.slice(-2500),
+          readUrls: st.readUrls.slice(-5000),
+          savedStories: st.savedStories,
+        }));
+      } catch {}
+    }
+
+    const appState = {
+      view: "briefing",
+      topic: "All",
+      query: "",
+      multiOnly: false,
+      strictCalm: false,
+      hideRead: false,
+      openIds: new Set(),
+      user: loadUserState(),
+    };
+
+    const ukFmt = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Europe/London",
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZoneName: "short",
+    });
+
+    function fmtUk(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? "" : ukFmt.format(d);
+    }
+
+    function relTime(tsSec) {
+      if (!tsSec) return "";
+      const mins = Math.floor((Date.now() / 1000 - tsSec) / 60);
+      if (!Number.isFinite(mins) || mins < 0) return "just now";
+      if (mins < 60) return `${Math.max(1, mins)}m ago`;
+      const hrs = Math.floor(mins / 60);
+      if (hrs < 24) return `${hrs}h ago`;
+      return `${Math.floor(hrs / 24)}d ago`;
+    }
+
+    function el(tag, attrs = {}, ...children) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "class") node.className = v;
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+        else if (v !== false && v != null) node.setAttribute(k, v === true ? "" : String(v));
+      }
+      for (const child of children.flat()) {
+        if (child != null) node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+      }
+      return node;
+    }
+
+    function getFilteredClusters() {
+      const readSet = new Set(appState.user.readStories);
+      const q = appState.query.trim().toLowerCase();
+      return (DATA.clusters || []).filter((c) => {
+        if (appState.topic !== "All" && !(c.topics || [c.primary_topic]).includes(appState.topic)) return false;
+        if (appState.multiOnly && (c.source_count || 1) < 2) return false;
+        if (appState.strictCalm && (c.lead_penalty || 0) > 0) return false;
+        if (appState.hideRead && readSet.has(c.id)) return false;
+        if (q) {
+          const hay = [
+            c.title,
+            c.summary,
+            ...(c.articles || []).map((a) => `${a.title} ${a.source}`),
+          ].join(" ").toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function getSavedClusters() {
+      return Object.values(appState.user.savedStories || {}).sort(
+        (a, b) => (b.saved_ts || 0) - (a.saved_ts || 0)
+      );
+    }
+
+    function toggleRead(storyId) {
+      const idx = appState.user.readStories.indexOf(storyId);
+      if (idx >= 0) appState.user.readStories.splice(idx, 1);
+      else appState.user.readStories.push(storyId);
+      persistUserState(appState.user);
+      render();
+    }
+
+    function markLinkRead(storyId, canonUrl) {
+      if (storyId && !appState.user.readStories.includes(storyId)) {
+        appState.user.readStories.push(storyId);
+      }
+      if (canonUrl && !appState.user.readUrls.includes(canonUrl)) {
+        appState.user.readUrls.push(canonUrl);
+      }
+      if (storyId) appState.openIds.add(storyId);
+      persistUserState(appState.user);
+      render();
+    }
+
+    function toggleSave(cluster) {
+      if (appState.user.savedStories[cluster.id]) {
+        delete appState.user.savedStories[cluster.id];
+      } else {
+        appState.user.savedStories[cluster.id] = { ...cluster, saved_ts: Date.now() / 1000 };
+      }
+      persistUserState(appState.user);
+      render();
+    }
+
+    function buildCard(c, savedView) {
+      const isRead = appState.user.readStories.includes(c.id);
+      const isSaved = Boolean(appState.user.savedStories[c.id]);
+      const isOpen = appState.openIds.has(c.id);
+
+      const topicBadges = (c.topics || [c.primary_topic]).slice(0, 3).map((t) =>
+        el("span", { class: "badge topic" }, t)
+      );
+      const srcBadge = c.source_count > 1
+        ? el("span", { class: "badge multi" }, `${c.source_count} outlets`)
+        : el("span", { class: "badge" }, c.lead_source || "");
+      const readBadge = isRead ? el("span", { class: "badge read-tag" }, "✓ Read") : null;
+      const ageNode = c.latest_ts ? el("span", {}, relTime(c.latest_ts)) : null;
+
+      const readBtn = el("button", {
+        type: "button",
+        class: isRead ? "act-btn active-read" : "act-btn",
+        onclick: (e) => { e.preventDefault(); e.stopPropagation(); toggleRead(c.id); },
+      }, isRead ? "✓ Read (undo)" : "Mark read");
+
+      const saveBtn = el("button", {
+        type: "button",
+        class: isSaved ? "act-btn active-save" : "act-btn",
+        onclick: (e) => { e.preventDefault(); e.stopPropagation(); toggleSave(c); },
+      }, savedView ? "✕ Remove" : (isSaved ? "★ Saved" : "☆ Save for later"));
+
+      const summaryNode = c.summary
+        ? el("p", { class: "summary" }, c.summary, " ", el("span", { class: "attr" }, `— ${c.summary_source}`))
+        : el("p", { class: "summary attr" }, `Lead headline from ${c.lead_source}`);
+
+      const closedHint = c.article_count > 1 ? `Compare ${c.article_count} free links ▾` : "Open free article link ▾";
+      const hintNode = el("div", { class: "hint" }, isOpen ? "Hide links ▴" : closedHint);
+
+      const rows = (c.articles || []).map((a) => {
+        const lRead = appState.user.readUrls.includes(a.canon_url || a.url);
+        const metaParts = [a.source, a.topic, a.published_ts ? relTime(a.published_ts) : ""].filter(Boolean);
+        return el("div", { class: "src-row" },
+          el("div", { class: "src-meta" },
+            metaParts.join(" · "),
+            lRead ? el("span", { class: "tick" }, "✓ Read") : null
+          ),
+          el("a", {
+            class: lRead ? "src-link link-read" : "src-link",
+            href: a.url,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            onclick: () => markLinkRead(c.id, a.canon_url || a.url),
+          }, a.title)
+        );
+      });
+
+      const details = el("details", { class: isRead ? "card is-read" : "card", open: isOpen },
+        el("summary", { class: "card-head" },
+          el("div", { class: "head-top" },
+            el("div", { class: "badges" }, ...topicBadges, srcBadge, readBadge, ageNode),
+            el("div", { class: "card-actions" }, readBtn, saveBtn)
+          ),
+          el("h2", { class: "headline" }, c.title),
+          summaryNode,
+          hintNode
+        ),
+        el("div", { class: "sources" }, ...rows)
+      );
+
+      details.addEventListener("toggle", () => {
+        if (details.open) appState.openIds.add(c.id);
+        else appState.openIds.delete(c.id);
+        hintNode.textContent = details.open ? "Hide links ▴" : closedHint;
+      });
+      return details;
+    }
+
+    function escHtml(s) {
+      return String(s || "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[ch]));
+    }
+
+    function downloadCleanHtml(clusters, title, filename) {
+      const cardsHtml = clusters.map((c) => {
+        const links = (c.articles || []).map((a) =>
+          `<div style="margin-bottom:8px;"><div style="font-size:0.78rem;color:#5c5952;font-weight:600;">${escHtml(a.source)} · ${escHtml(a.topic)}</div><a href="${escHtml(a.url)}" target="_blank" rel="noopener noreferrer" style="color:#1c1b18;font-weight:500;">${escHtml(a.title)}</a></div>`
+        ).join("");
+        const sum = c.summary
+          ? `<p style="margin:0 0 8px;color:#5c5952;font-size:0.95rem;">${escHtml(c.summary)} <em>— ${escHtml(c.summary_source)}</em></p>`
+          : "";
+        return `<details style="background:#fff;border:1px solid #e1ded6;border-radius:10px;margin-bottom:12px;overflow:hidden;"><summary style="padding:15px 18px;cursor:pointer;list-style:none;"><div style="font-size:0.78rem;color:#1d4ed8;font-weight:600;margin-bottom:6px;">${escHtml((c.topics || [c.primary_topic]).join(" · "))}</div><h2 style="margin:0 0 6px;font-family:Georgia,serif;font-size:1.18rem;">${escHtml(c.title)}</h2>${sum}<div style="font-size:0.8rem;color:#1d4ed8;">Read free links ▾</div></summary><div style="padding:12px 18px;background:#faf9f6;border-top:1px solid #e1ded6;">${links}</div></details>`;
+      }).join("");
+
+      const doc = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escHtml(title)}</title></head><body style="margin:0;background:#f6f5f1;color:#1c1b18;font-family:system-ui,-apple-system,sans-serif;line-height:1.5;"><div style="max-width:820px;margin:0 auto;padding:28px 16px 64px;"><h1 style="margin:0 0 6px;font-family:Georgia,serif;">${escHtml(title)}</h1><p style="margin:0 0 22px;color:#5c5952;font-size:0.92rem;">Updated ${escHtml(fmtUk(DATA.generated_at))} · ${clusters.length} stories</p>${cardsHtml || "<p>No stories in this view.</p>"}</div></body></html>`;
+      const blob = new Blob([doc], { type: "text/html;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    }
+
+    function render() {
+      const stats = DATA.stats || {};
+      document.getElementById("heroSub").textContent =
+        `Updated ${fmtUk(DATA.generated_at)} · ${stats.stories_count || 0} stories (${stats.multi_source_count || 0} multi-source)`;
+
+      const ghLink = document.getElementById("refreshGithubLink");
+      if (DATA.actions_url) {
+        ghLink.href = DATA.actions_url;
+        ghLink.hidden = false;
+      }
+
+      const savedArr = getSavedClusters();
+      const tabBriefing = document.getElementById("tabBriefing");
+      const tabSaved = document.getElementById("tabSaved");
+      tabSaved.textContent = `Saved for Later (${savedArr.length})`;
+      tabBriefing.classList.toggle("active", appState.view === "briefing");
+      tabSaved.classList.toggle("active", appState.view === "saved");
+      document.getElementById("briefingSection").hidden = appState.view !== "briefing";
+      document.getElementById("savedSection").hidden = appState.view !== "saved";
+
+      // Topic pills
+      const allClusters = DATA.clusters || [];
+      const topics = ["All", ...(DATA.topic_order || [])];
+      for (const c of allClusters) {
+        for (const t of c.topics || [c.primary_topic]) {
+          if (t && !topics.includes(t)) topics.push(t);
+        }
+      }
+      const pillNodes = topics.map((t) => {
+        const cnt = t === "All"
+          ? allClusters.length
+          : allClusters.filter((c) => (c.topics || [c.primary_topic]).includes(t)).length;
+        return el("button", {
+          type: "button",
+          class: t === appState.topic ? "pill-btn active" : "pill-btn",
+          onclick: () => { appState.topic = t; render(); },
+        }, `${t} (${cnt})`);
+      });
+      document.getElementById("topicPills").replaceChildren(...pillNodes);
+
+      // Briefing cards
+      const filtered = getFilteredClusters();
+      document.getElementById("statusBar").textContent =
+        `Showing ${filtered.length} of ${allClusters.length} stories · ${appState.user.readStories.length} marked read`;
+      const listEl = document.getElementById("storiesList");
+      if (filtered.length === 0) {
+        listEl.replaceChildren(el("div", { class: "empty" }, "No stories match your current filters."));
+      } else {
+        listEl.replaceChildren(...filtered.map((c) => buildCard(c, false)));
+      }
+
+      // Saved cards
+      document.getElementById("savedStatus").textContent =
+        `${savedArr.length} saved ${savedArr.length === 1 ? "story" : "stories"} stored privately in this browser`;
+      const savedEl = document.getElementById("savedList");
+      if (savedArr.length === 0) {
+        savedEl.replaceChildren(el("div", { class: "empty" }, "Click ☆ Save for later on any story to keep it here across days."));
+      } else {
+        savedEl.replaceChildren(...savedArr.map((c) => buildCard(c, true)));
+      }
+
+      // Footer health
+      const failed = stats.failed || [];
+      document.getElementById("feedFooter").textContent = failed.length
+        ? `${stats.feeds_ok}/${stats.feeds_total} feeds loaded (${stats.articles_scanned} articles) · Skipped: ${failed.map((f) => `${f.name} (${f.topic})`).join(", ")}`
+        : `${stats.feeds_ok}/${stats.feeds_total} feeds loaded · ${stats.articles_scanned} articles scanned · Automated daily via GitHub Actions`;
+    }
+
+    document.getElementById("tabBriefing").addEventListener("click", () => { appState.view = "briefing"; render(); });
+    document.getElementById("tabSaved").addEventListener("click", () => { appState.view = "saved"; render(); });
+    document.getElementById("searchInput").addEventListener("input", (e) => { appState.query = e.target.value; render(); });
+    document.getElementById("multiOnly").addEventListener("change", (e) => { appState.multiOnly = e.target.checked; render(); });
+    document.getElementById("strictCalm").addEventListener("change", (e) => { appState.strictCalm = e.target.checked; render(); });
+    document.getElementById("hideRead").addEventListener("change", (e) => { appState.hideRead = e.target.checked; render(); });
+
+    document.getElementById("downloadHtmlBtn").addEventListener("click", () => {
+      const clusters = appState.view === "saved" ? getSavedClusters() : getFilteredClusters();
+      const label = appState.view === "saved"
+        ? "Saved Reading List"
+        : (appState.topic === "All" ? "Daily Briefing" : `Daily Briefing — ${appState.topic}`);
+      const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+      downloadCleanHtml(clusters, label, `${slug}.html`);
+    });
+
+    document.getElementById("downloadSavedBtn").addEventListener("click", () => {
+      downloadCleanHtml(getSavedClusters(), "Saved Reading List", "saved_reading_list.html");
+    });
+
+    document.getElementById("backupJsonBtn").addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(appState.user, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "news_reader_backup.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    });
+
+    const restoreInput = document.getElementById("restoreFileInput");
+    document.getElementById("restoreJsonBtn").addEventListener("click", () => restoreInput.click());
+    restoreInput.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        appState.user = {
+          readStories: Array.isArray(parsed.readStories) ? parsed.readStories : (Array.isArray(parsed.read_stories) ? parsed.read_stories : []),
+          readUrls: Array.isArray(parsed.readUrls) ? parsed.readUrls : (Array.isArray(parsed.read_urls) ? parsed.read_urls : []),
+          savedStories: parsed.savedStories || parsed.saved_stories || {},
+        };
+        persistUserState(appState.user);
+        render();
+        alert("Backup restored!");
+      } catch (err) {
+        alert("Could not read backup JSON: " + err.message);
+      } finally {
+        restoreInput.value = "";
+      }
+    });
+
+    document.getElementById("clearReadBtn").addEventListener("click", () => {
+      appState.user.readStories = [];
+      appState.user.readUrls = [];
+      persistUserState(appState.user);
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>
+"""
+
+
+def main() -> None:
+    print("Scraping all 10 paywall-free news topics...")
+    data = build_briefing_data()
+    stats = data["stats"]
+    print(
+        f"Done: {stats['feeds_ok']}/{stats['feeds_total']} feeds OK, "
+        f"{stats['articles_scanned']} articles -> {stats['stories_count']} story cards "
+        f"({stats['multi_source_count']} multi-source)."
+    )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    (OUTPUT_DIR / ".nojekyll").write_text("", encoding="utf-8")
+
+    json_str = json.dumps(data, ensure_ascii=False)
+    (OUTPUT_DIR / "briefing.json").write_text(json_str, encoding="utf-8")
+
+    # Escape </ so embedded JSON can never close the <script> tag prematurely
+    safe_json = json_str.replace("</", "<\\/")
+    page_html = HTML_TEMPLATE.replace("__BRIEFING_JSON__", safe_json)
+    (OUTPUT_DIR / "index.html").write_text(page_html, encoding="utf-8")
+    print(f"Wrote {OUTPUT_DIR / 'index.html'}")
+
+
+if __name__ == "__main__":
+    main()
