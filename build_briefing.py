@@ -1322,6 +1322,41 @@ HTML_TEMPLATE = r"""<!doctype html>
     let pendingSearch = null;
 
     function getSavedToken() {
+      try {
+        return (localStorage.getItem(TOKEN_KEY) || "").trim();
+      } catch {
+        return "";
+      }
+    }
+
+    function setSavedToken(val) {
+      try {
+        const clean = String(val || "").trim();
+        if (clean) localStorage.setItem(TOKEN_KEY, clean);
+        else localStorage.removeItem(TOKEN_KEY);
+      } catch {}
+    }
+
+    function showBanner(msg, kind = "") {
+      const banner = document.getElementById("refreshBanner");
+      if (!banner) return;
+      banner.textContent = msg;
+      banner.className = "refresh-banner" + (kind === "ok" ? " is-ok" : kind === "err" ? " is-err" : "");
+      banner.hidden = !msg;
+    }
+
+    function syncTokenUi() {
+      const hasToken = Boolean(getSavedToken());
+      const stateText = document.getElementById("tokenStateText");
+      const clearBtn = document.getElementById("clearTokenBtn");
+      if (stateText) {
+        stateText.textContent = hasToken
+          ? "✓ Token saved privately in this browser."
+          : "No token saved on this device yet.";
+      }
+      if (clearBtn) clearBtn.hidden = !hasToken;
+    }
+
     async function pollForUpdatedBriefing(prevGeneratedAt, startedMs, searchQuery = "") {
       const maxWaitMs = 210000;
       const runLabel = searchQuery
@@ -1343,7 +1378,7 @@ HTML_TEMPLATE = r"""<!doctype html>
                 appState.topic = fresh.custom_topic;
                 appState.query = "";
                 document.getElementById("searchInput").value = "";
-              } else if (searchQuery) {
+              } else {
                 appState.topic = "All";
               }
               render();
@@ -1482,7 +1517,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 
     const appState = {
       view: "briefing",
-      topic: "All",
+      topic: DATA.custom_topic || "All",
       query: "",
       multiOnly: false,
       strictCalm: false,
@@ -1718,6 +1753,8 @@ HTML_TEMPLATE = r"""<!doctype html>
           if (t && !topics.includes(t)) topics.push(t);
         }
       }
+      if (!topics.includes(appState.topic)) appState.topic = "All";
+
       const pillNodes = topics.map((t) => {
         const cnt = t === "All"
           ? allClusters.length
