@@ -1,7 +1,3 @@
-Clean Workflow Code (Copy Everything Inside the Box Below)
-
-Copy only the code inside the grey box below and paste it into .github/workflows/daily_news.yml on GitHub:
-
 name: Daily 6am News Briefing
 
 on:
@@ -100,4 +96,3 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
-
