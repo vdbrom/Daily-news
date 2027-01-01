@@ -258,6 +258,7 @@ DEFAULT_TOPICS = {
             "name": "UK Defence Journal",
             "priority": 1,
             "min_lookback_hours": 120,
+            "reroute_non_uk_to": "World Defence",
             "url": "https://ukdefencejournal.org.uk/feed/",
         },
         {
@@ -327,31 +328,31 @@ DEFAULT_TOPICS = {
     ],
 }
 
-ALLOWED_ACRONYMS = {
-    "NATO", "OPEC", "NASA", "UEFA", "FIFA", "OFCOM", "FTSE", "NHS", "BBC",
-    "ITV", "GDPR", "EFL", "MOD", "RAF", "AWE", "STEM", "GCSE", "OFSTED",
-    "AUKUS", "UNHCR", "WHO", "COP", "AI", "UK", "US", "EU", "UN", "F1",
-}
-
-# ==============================================================================
-# 2. TEXT CLEANING, ANTI-CLICKBAIT & URL HELPERS
-# ==============================================================================
-
-TAG_RE = re.compile(r"<[^>]+>")
+# Match HTML comments and real tags without eating literal comparisons like "5 < 10 and 20 > 15"
+TAG_RE = re.compile(r"<!--.*?-->|</?[a-zA-Z][^>]*>", re.S)
 WS_RE = re.compile(r"\s+")
 CAPS_RE = re.compile(r"\b[A-Z]{4,}\b")
+
+# Strips WordPress RSS footers ("The post ... appeared first on ...")
+WP_FOOTER_RE = re.compile(
+    r"\bthe\s+post\s+(?:(?!\bthe\s+post\s+).){1,220}?\bappeared\s+first\s+on\b.*$",
+    re.I | re.S,
+)
 
 
 def clean_html_text(raw: str) -> str:
     if not raw:
         return ""
-    text = TAG_RE.sub(" ", str(raw))
+    # Unescape before stripping so double-escaped tags (&lt;p&gt;) are cleaned too
+    text = html.unescape(str(raw))
+    text = TAG_RE.sub(" ", text)
     text = html.unescape(text)
     return WS_RE.sub(" ", text).strip()
 
 
 def clean_summary(raw: str, title: str = "") -> str:
     text = clean_html_text(raw)
+    text = WP_FOOTER_RE.sub("", text).strip()
     text = re.sub(r"\s*(Continue reading|Read more)\.{0,3}\s*$", "", text, flags=re.I).strip()
     if not text or (title and text.lower() == title.lower()):
         return ""
@@ -416,7 +417,46 @@ def clickbait_penalty(title: str) -> int:
 def make_story_id(lead_url: str, title: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:64]
     canon = canonicalize_url(lead_url)
-    return f"{slug}::{canon}" if slug else canon
+# Strips outlet self-references and foreign possessives like "Indonesia's Ministry
+# of Defence" / "Ukraine's MoD" so UK Defence Journal's British spelling does not
+# keep global defence stories pinned inside UK Defence.
+UKDJ_SELF_REF_RE = re.compile(r"\b(?:uk\s+defence\s+journal|ukdj)\b", re.I)
+FOREIGN_MOD_RE = re.compile(
+    r"\b(?!uk['’]s\b|britain['’]s\b|england['’]s\b|scotland['’]s\b|wales['’]?s?\b)"
+    r"[a-z]+['’]s\s+(?:ministry\s+of\s+defence|mod)\b",
+    re.I,
+)
+
+# Case-insensitive UK forces, geography, bases, and programmes
+# (fixed-width lookbehinds exclude "New England" and "New South Wales").
+UK_DEFENCE_TEXT_RE = re.compile(
+    r"\b(?:"
+    r"united\s+kingdom|britain(?:['’]s)?|british|"
+    r"royal\s+navy|royal\s+air\s+force|royal\s+marines|royal\s+fleet\s+auxiliary|"
+    r"ministry\s+of\s+defence|whitehall|downing\s+street|"
+    r"(?<!new )england|scotland|scottish|(?<!new south )wales|welsh|northern\s+ireland|"
+    r"falklands?|gibraltar|chagos|diego\s+garcia|akrotiri|"
+    r"faslane|devonport\s+dockyard|rosyth|barrow-in-furness|"
+    r"lossiemouth|coningsby|brize\s+norton|marham|waddington|yeovilton|culdrose|"
+    r"type\s+(?:26|31|32|45|83)|(?:astute|dreadnought|vanguard)[-\s]class|aukus|gcap"
+    r")\b",
+    re.I,
+)
+
+# Case-sensitive UK acronyms and warship prefixes (avoids matching "mod", etc.)
+UK_DEFENCE_ACRONYM_RE = re.compile(
+    r"\b(?:UK|MoD|MOD|RAF|RFA|HMNB|DSTL)\b|\bU\.K\.(?!\w)|\bHMS(?=\s+[A-Z])"
+)
+
+
+def is_uk_defence_article(title: str, description: str = "") -> bool:
+    """Return True when a defence article's headline or blurb references the UK."""
+    cleaned_desc = WP_FOOTER_RE.sub(" ", description or "")
+    combined = UKDJ_SELF_REF_RE.sub(" ", f"{title or ''} {cleaned_desc}")
+    combined = FOREIGN_MOD_RE.sub(" ", combined)
+    return bool(
+        UK_DEFENCE_TEXT_RE.search(combined) or UK_DEFENCE_ACRONYM_RE.search(combined)
+    )
 
 
 # ==============================================================================
@@ -429,6 +469,7 @@ def fetch_single_feed(feed_cfg: dict) -> tuple[list[dict], dict]:
     name = feed_cfg["name"]
     url = feed_cfg["url"]
     is_gnews = bool(feed_cfg.get("is_gnews")) or ("news.google.com" in url)
+    reroute_non_uk_to = feed_cfg.get("reroute_non_uk_to")
     effective_hours = max(DEFAULT_LOOKBACK_HOURS, int(feed_cfg.get("min_lookback_hours", 0)))
     now_ts = time.time()
     cutoff_ts = now_ts - effective_hours * 3600
@@ -479,6 +520,7 @@ def fetch_single_feed(feed_cfg: dict) -> tuple[list[dict], dict]:
                     ts = now_ts
 
             summary = ""
+            raw_summary_text = ""
             if not is_gnews:
                 raw_desc = (
                     entry.get("summary")
@@ -489,7 +531,12 @@ def fetch_single_feed(feed_cfg: dict) -> tuple[list[dict], dict]:
                         else ""
                     )
                 )
+                raw_summary_text = clean_html_text(raw_desc)
                 summary = clean_summary(raw_desc, title=title)
+
+            article_topic = topic
+            if reroute_non_uk_to and not is_uk_defence_article(title, raw_summary_text):
+                article_topic = reroute_non_uk_to
 
             articles.append(
                 {
@@ -498,7 +545,7 @@ def fetch_single_feed(feed_cfg: dict) -> tuple[list[dict], dict]:
                     "canon_url": canonicalize_url(link),
                     "summary": summary,
                     "source": source_name,
-                    "topic": topic,
+                    "topic": article_topic,
                     "priority": int(feed_cfg.get("priority", 2)),
                     "penalty": clickbait_penalty(title),
                     "published_ts": ts,
@@ -784,6 +831,7 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
       background: var(--bg);
@@ -1534,6 +1582,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
+      hourCycle: "h23",
       timeZoneName: "short",
     });
 
@@ -1609,7 +1658,8 @@ HTML_TEMPLATE = r"""<!doctype html>
       }
       if (storyId) appState.openIds.add(storyId);
       persistUserState(appState.user);
-      render();
+      // Defer DOM replacement so mobile browsers (e.g. iOS Safari) finish opening the link first
+      setTimeout(() => render(), 100);
     }
 
     function toggleSave(cluster) {
@@ -1880,10 +1930,14 @@ HTML_TEMPLATE = r"""<!doctype html>
       if (!file) return;
       try {
         const parsed = JSON.parse(await file.text());
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Backup file must contain a JSON object.");
+        }
+        const rawSaved = parsed.savedStories ?? parsed.saved_stories;
         appState.user = {
           readStories: Array.isArray(parsed.readStories) ? parsed.readStories : (Array.isArray(parsed.read_stories) ? parsed.read_stories : []),
           readUrls: Array.isArray(parsed.readUrls) ? parsed.readUrls : (Array.isArray(parsed.read_urls) ? parsed.read_urls : []),
-          savedStories: parsed.savedStories || parsed.saved_stories || {},
+          savedStories: rawSaved && typeof rawSaved === "object" && !Array.isArray(rawSaved) ? rawSaved : {},
         };
         persistUserState(appState.user);
         render();
