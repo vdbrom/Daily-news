@@ -35,6 +35,16 @@ MAX_WORKERS = 12
 USER_AGENT = "DailyNewsBriefingBot/1.0 (Personal UK RSS Reader)"
 OUTPUT_DIR = Path("site")
 
+# Topics kept isolated during TF-IDF headline clustering so a national headline
+# (e.g. "New Year Honours", "GCSE results", "Storm...") cannot merge with and
+# take over a local, positive, or specialist sports card.
+ISOLATED_TOPICS = {
+    "Westmorland & Furness",
+    "Positive News",
+    "F1",
+    "League Two",
+}
+
 # Lower priority number = calmer straight-news outlet preferred for card titles.
 # min_lookback_hours keeps lower-frequency topics (local, positive, education,
 # League Two, defence) richly populated every morning.
@@ -68,8 +78,9 @@ DEFAULT_TOPICS = {
                 "q=(%22Westmorland+and+Furness%22+OR+Kendal+OR+%22Barrow-in-Furness%22+"
                 "OR+Ulverston+OR+Penrith+OR+Windermere+OR+Ambleside+OR+%22Grange-over-Sands%22+"
                 "OR+Appleby)+when:7d+"
-                "(site:bbc.co.uk+OR+site:cumbriacrack.com+OR+site:itv.com+OR+"
-                "site:theguardian.com+OR+site:westmorlandandfurness.gov.uk)"
+                "(site:bbc.co.uk/news+OR+site:cumbriacrack.com+OR+site:itv.com/news/border+"
+                "OR+site:westmorlandandfurness.gov.uk)+"
+                "-site:bbc.co.uk/sport"
                 "&hl=en-GB&gl=GB&ceid=GB:en"
             ),
         },
@@ -482,7 +493,11 @@ def fetch_single_feed(feed_cfg: dict) -> tuple[list[dict], dict]:
         }
 
 
-def cluster_articles_tfidf(articles: list[dict], threshold: float = 0.34) -> list[dict]:
+def cluster_articles_tfidf(
+    articles: list[dict],
+    same_topic_threshold: float = 0.38,
+    cross_topic_threshold: float = 0.56,
+) -> list[dict]:
     if not articles:
         return []
 
@@ -524,13 +539,27 @@ def cluster_articles_tfidf(articles: list[dict], threshold: float = 0.34) -> lis
 
             seed_indices: list[int] = []
             for idx, art in enumerate(unique_articles):
+                art_topics = set(art["topics"])
+                art_isolated = bool(art_topics & ISOLATED_TOPICS)
+
                 best_g = -1
-                best_sim = threshold
+                best_sim = -1.0
                 for g_i, seed_idx in enumerate(seed_indices):
+                    seed_topics = set(unique_articles[seed_idx]["topics"])
+                    shares_topic = bool(art_topics & seed_topics)
+
+                    # Never merge local/positive/specialist topics into unrelated topics
+                    if not shares_topic and (
+                        art_isolated or bool(seed_topics & ISOLATED_TOPICS)
+                    ):
+                        continue
+
+                    needed = same_topic_threshold if shares_topic else cross_topic_threshold
                     sim = float(sim_matrix[idx, seed_idx])
-                    if sim >= best_sim:
+                    if sim >= needed and sim > best_sim:
                         best_sim = sim
                         best_g = g_i
+
                 if best_g >= 0:
                     groups[best_g].append(art)
                 else:
