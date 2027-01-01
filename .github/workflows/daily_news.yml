@@ -1,9 +1,22 @@
+Clean Workflow Code (Copy Everything Inside the Box Below)
+
+Copy only the code inside the grey box below and paste it into .github/workflows/daily_news.yml on GitHub:
+
 name: Daily 6am News Briefing
 
 on:
-  # Lets you trigger a fresh scrape anytime (e.g. in the afternoon)
-  # via the "Refresh via GitHub" button on your news page
+  # Lets you trigger a fresh scrape (or a live custom topic search)
+  # directly from your news page or GitHub Actions
   workflow_dispatch:
+    inputs:
+      custom_query:
+        description: "Optional live search topic (free UK & world outlets)"
+        required: false
+        default: ""
+      custom_days:
+        description: "Lookback days for custom search (1-14)"
+        required: false
+        default: "7"
 
   # Runs at 05:05 UTC (6:05 AM BST in summer) and 06:05 UTC (6:05 AM GMT in winter).
   # The UK clock check below ensures it only actually scrapes during the 6am London hour.
@@ -61,6 +74,9 @@ jobs:
 
       - name: Scrape feeds and build briefing webpage
         if: steps.gate.outputs.run == 'true'
+        env:
+          CUSTOM_QUERY: ${{ inputs.custom_query }}
+          CUSTOM_DAYS: ${{ inputs.custom_days }}
         run: python build_briefing.py
 
       - name: Configure GitHub Pages
@@ -84,3 +100,4 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
