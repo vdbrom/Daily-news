@@ -1,0 +1,86 @@
+name: Daily 6am News Briefing
+
+on:
+  # Lets you trigger a fresh scrape anytime (e.g. in the afternoon)
+  # via the "Refresh via GitHub" button on your news page
+  workflow_dispatch:
+
+  # Runs at 05:05 UTC (6:05 AM BST in summer) and 06:05 UTC (6:05 AM GMT in winter).
+  # The UK clock check below ensures it only actually scrapes during the 6am London hour.
+  schedule:
+    - cron: "5 5 * * *"
+    - cron: "5 6 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.gate.outputs.run }}
+    steps:
+      - name: Check trigger and UK time
+        id: gate
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Manual trigger detected - running fresh scrape now."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            UK_HOUR=$(python3 -c "from datetime import datetime; from zoneinfo import ZoneInfo; print(datetime.now(ZoneInfo('Europe/London')).hour)")
+            echo "Scheduled trigger - current London hour is ${UK_HOUR}."
+            if [ "$UK_HOUR" = "6" ]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Not 6am UK time (GMT/BST guard) - skipping this slot."
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Checkout repository
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Scrape feeds and build briefing webpage
+        if: steps.gate.outputs.run == 'true'
+        run: python build_briefing.py
+
+      - name: Configure GitHub Pages
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload site artifact
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
