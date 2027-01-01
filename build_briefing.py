@@ -15,7 +15,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
 import feedparser
@@ -44,6 +44,32 @@ ISOLATED_TOPICS = {
     "F1",
     "League Two",
 }
+
+# Paywall-free UK & international outlets queried in parallel during a live
+# on-demand topic search (split into 3 compact batches for reliable RSS results).
+CUSTOM_SEARCH_BATCHES = [
+    (
+        "UK & Wire Free Search",
+        1,
+        ["bbc.co.uk", "theguardian.com", "apnews.com", "news.sky.com", "channel4.com"],
+    ),
+    (
+        "World Free Search",
+        2,
+        ["aljazeera.com", "france24.com", "dw.com", "npr.org", "pbs.org"],
+    ),
+    (
+        "Defence & Local Free Search",
+        2,
+        [
+            "ukdefencejournal.org.uk",
+            "breakingdefense.com",
+            "defenseone.com",
+            "cumbriacrack.com",
+            "schoolsweek.co.uk",
+        ],
+    ),
+]
 
 # Lower priority number = calmer straight-news outlet preferred for card titles.
 # min_lookback_hours keeps lower-frequency topics (local, positive, education,
@@ -493,10 +519,43 @@ def fetch_single_feed(feed_cfg: dict) -> tuple[list[dict], dict]:
         }
 
 
+def build_custom_search_feeds(
+    custom_query: str, custom_days: int
+) -> tuple[str, list[dict]]:
+    """Build parallel paywall-free Google News RSS feeds for an on-demand search."""
+    q_clean = WS_RE.sub(" ", str(custom_query or "")).strip()[:120]
+    if not q_clean:
+        return "", []
+
+    days = max(1, min(14, int(custom_days or 7)))
+    topic_label = f"Search: {q_clean}"
+    lookback_hours = days * 24
+    feeds = []
+    for batch_name, priority, domains in CUSTOM_SEARCH_BATCHES:
+        site_clause = " OR ".join(f"site:{d}" for d in domains)
+        full_q = f"({q_clean}) when:{days}d ({site_clause})"
+        url = (
+            "https://news.google.com/rss/search?"
+            f"q={quote_plus(full_q)}&hl=en-GB&gl=GB&ceid=GB:en"
+        )
+        feeds.append(
+            {
+                "name": batch_name,
+                "topic": topic_label,
+                "priority": priority,
+                "min_lookback_hours": lookback_hours,
+                "is_gnews": True,
+                "url": url,
+            }
+        )
+    return topic_label, feeds
+
+
 def cluster_articles_tfidf(
     articles: list[dict],
     same_topic_threshold: float = 0.38,
     cross_topic_threshold: float = 0.56,
+    extra_isolated: set[str] | None = None,
 ) -> list[dict]:
     if not articles:
         return []
@@ -537,10 +596,11 @@ def cluster_articles_tfidf(
             matrix = vectorizer.fit_transform([a["title"] for a in unique_articles])
             sim_matrix = cosine_similarity(matrix)
 
+            isolated_topics = ISOLATED_TOPICS | (extra_isolated or set())
             seed_indices: list[int] = []
             for idx, art in enumerate(unique_articles):
                 art_topics = set(art["topics"])
-                art_isolated = bool(art_topics & ISOLATED_TOPICS)
+                art_isolated = bool(art_topics & isolated_topics)
 
                 best_g = -1
                 best_sim = -1.0
@@ -548,9 +608,9 @@ def cluster_articles_tfidf(
                     seed_topics = set(unique_articles[seed_idx]["topics"])
                     shares_topic = bool(art_topics & seed_topics)
 
-                    # Never merge local/positive/specialist topics into unrelated topics
+                    # Never merge local/positive/specialist/custom-search topics into unrelated topics
                     if not shares_topic and (
-                        art_isolated or bool(seed_topics & ISOLATED_TOPICS)
+                        art_isolated or bool(seed_topics & isolated_topics)
                     ):
                         continue
 
@@ -625,6 +685,16 @@ def build_briefing_data() -> dict:
             entry["topic"] = topic
             feed_list.append(entry)
 
+    raw_query = WS_RE.sub(" ", os.environ.get("CUSTOM_QUERY", "")).strip()[:120]
+    raw_days = os.environ.get("CUSTOM_DAYS", "7").strip()
+    try:
+        custom_days = max(1, min(14, int(raw_days))) if raw_days else 7
+    except ValueError:
+        custom_days = 7
+
+    custom_topic, custom_feeds = build_custom_search_feeds(raw_query, custom_days)
+    feed_list.extend(custom_feeds)
+
     all_articles = []
     statuses = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
@@ -634,17 +704,22 @@ def build_briefing_data() -> dict:
             all_articles.extend(arts)
             statuses.append(st)
 
-    clusters = cluster_articles_tfidf(all_articles)
+    extra_isolated = {custom_topic} if custom_topic else set()
+    clusters = cluster_articles_tfidf(all_articles, extra_isolated=extra_isolated)
     failed = [s for s in statuses if not s["ok"]]
     now_iso = datetime.now(timezone.utc).isoformat()
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     branch = os.environ.get("GITHUB_REF_NAME", "main").strip() or "main"
     workflow = "daily_news.yml"
     actions_url = f"https://github.com/{repo}/actions/workflows/{workflow}" if repo else ""
+    topic_order = ([custom_topic] if custom_topic else []) + list(DEFAULT_TOPICS.keys())
 
     return {
         "generated_at": now_iso,
-        "topic_order": list(DEFAULT_TOPICS.keys()),
+        "topic_order": topic_order,
+        "custom_query": raw_query,
+        "custom_topic": custom_topic,
+        "custom_days": custom_days if custom_topic else None,
         "repo": repo,
         "branch": branch,
         "workflow": workflow,
@@ -831,6 +906,62 @@ HTML_TEMPLATE = r"""<!doctype html>
     .token-meta a { color: var(--accent); text-decoration: none; font-weight: 600; }
     .token-meta a:hover { text-decoration: underline; }
 
+    .live-search-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+    }
+    .live-search-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 6px;
+      margin-bottom: 8px;
+      font-size: 0.84rem;
+    }
+    .live-search-sub {
+      color: var(--muted);
+      font-size: 0.79rem;
+    }
+    .live-search-form {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .live-search-form input {
+      flex: 1;
+      min-width: 190px;
+      padding: 8px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card-sub);
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    .live-search-form select {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card-sub);
+      color: var(--text);
+      font-size: 0.86rem;
+    }
+    .live-search-btn {
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .live-search-btn:hover { opacity: 0.92; }
+    .live-search-btn:disabled { opacity: 0.6; cursor: wait; }
+
     .view-tabs {
       display: flex;
       gap: 8px;
@@ -881,6 +1012,17 @@ HTML_TEMPLATE = r"""<!doctype html>
       border-color: var(--accent);
       color: var(--accent);
       font-weight: 600;
+    }
+    .pill-btn.custom-pill {
+      border-color: var(--multi-text);
+      background: var(--multi-bg);
+      color: var(--multi-text);
+      font-weight: 600;
+    }
+    .pill-btn.custom-pill.active {
+      background: var(--multi-text);
+      border-color: var(--multi-text);
+      color: #ffffff;
     }
     .filter-row {
       display: flex;
@@ -1119,6 +1261,22 @@ HTML_TEMPLATE = r"""<!doctype html>
       </div>
     </div>
 
+    <div class="live-search-box" id="liveSearchBox" hidden>
+      <div class="live-search-head">
+        <strong>🔍 Live News Scrape</strong>
+        <span class="live-search-sub">Search any breaking story across 15 free UK &amp; world outlets</span>
+      </div>
+      <form class="live-search-form" id="liveSearchForm">
+        <input type="search" id="liveSearchInput" placeholder='e.g. "Sudan conflict", "NHS strikes", "Lake District"…' aria-label="Topic to scrape" maxlength="120" />
+        <select id="liveSearchDays" aria-label="Search timeframe">
+          <option value="2">Last 48 hours</option>
+          <option value="7" selected>Last 7 days</option>
+          <option value="14">Last 14 days</option>
+        </select>
+        <button type="submit" class="live-search-btn" id="liveSearchBtn">Scrape Topic</button>
+      </form>
+    </div>
+
     <div class="view-tabs">
       <button type="button" class="view-tab active" id="tabBriefing">Daily Briefing</button>
       <button type="button" class="view-tab" id="tabSaved">Saved for Later (0)</button>
@@ -1161,45 +1319,18 @@ HTML_TEMPLATE = r"""<!doctype html>
     const STORAGE_KEY = "dnr_github_pages_state_v1";
     const TOKEN_KEY = "dnr_github_refresh_token_v1";
     let refreshInFlight = false;
+    let pendingSearch = null;
 
     function getSavedToken() {
-      try { return (localStorage.getItem(TOKEN_KEY) || "").trim(); } catch { return ""; }
-    }
-
-    function setSavedToken(tok) {
-      try {
-        const clean = (tok || "").trim();
-        if (clean) localStorage.setItem(TOKEN_KEY, clean);
-        else localStorage.removeItem(TOKEN_KEY);
-      } catch {}
-    }
-
-    function showBanner(msg, tone = "") {
-      const box = document.getElementById("refreshBanner");
-      if (!msg) {
-        box.hidden = true;
-        box.textContent = "";
-        box.className = "refresh-banner";
-        return;
-      }
-      box.textContent = msg;
-      box.className = tone ? `refresh-banner is-${tone}` : "refresh-banner";
-      box.hidden = false;
-    }
-
-    function syncTokenUi() {
-      const hasToken = Boolean(getSavedToken());
-      document.getElementById("clearTokenBtn").hidden = !hasToken;
-      document.getElementById("tokenStateText").textContent = hasToken
-        ? "Token saved privately on this device. Tap ↻ Refresh Now anytime."
-        : "No token saved on this device yet.";
-    }
-
-    async function pollForUpdatedBriefing(prevGeneratedAt, startedMs) {
+    async function pollForUpdatedBriefing(prevGeneratedAt, startedMs, searchQuery = "") {
       const maxWaitMs = 210000;
+      const runLabel = searchQuery
+        ? `Searching free UK & world outlets for "${searchQuery}"`
+        : "Scrape running on GitHub";
+
       while (Date.now() - startedMs < maxWaitMs) {
         const secs = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
-        showBanner(`Scrape running on GitHub… (${secs}s) — new headlines will appear automatically.`);
+        showBanner(`${runLabel}… (${secs}s) — results will appear automatically.`);
         await new Promise((r) => setTimeout(r, 5000));
         try {
           const res = await fetch(`./briefing.json?t=${Date.now()}`, { cache: "no-store" });
@@ -1207,11 +1338,29 @@ HTML_TEMPLATE = r"""<!doctype html>
             const fresh = await res.json();
             if (fresh && fresh.generated_at && fresh.generated_at !== prevGeneratedAt) {
               DATA = fresh;
+              if (fresh.custom_topic) {
+                appState.view = "briefing";
+                appState.topic = fresh.custom_topic;
+                appState.query = "";
+                document.getElementById("searchInput").value = "";
+              } else if (searchQuery) {
+                appState.topic = "All";
+              }
               render();
-              showBanner(
-                `✓ Briefing updated (${fmtUk(fresh.generated_at)}) — ${fresh.stats?.stories_count || 0} stories loaded.`,
-                "ok"
-              );
+              if (fresh.custom_topic) {
+                const matchCount = (fresh.clusters || []).filter((c) =>
+                  (c.topics || [c.primary_topic]).includes(fresh.custom_topic)
+                ).length;
+                showBanner(
+                  `✓ Live search ready: ${matchCount} ${matchCount === 1 ? "story" : "stories"} found for "${fresh.custom_query}" (last ${fresh.custom_days || 7}d).`,
+                  "ok"
+                );
+              } else {
+                showBanner(
+                  `✓ Briefing updated (${fmtUk(fresh.generated_at)}) — ${fresh.stats?.stories_count || 0} stories loaded.`,
+                  "ok"
+                );
+              }
               return true;
             }
           }
@@ -1224,10 +1373,12 @@ HTML_TEMPLATE = r"""<!doctype html>
       return false;
     }
 
-    async function triggerOneTapRefresh() {
+    async function triggerOneTapRefresh(customQuery = "", customDays = 7) {
       if (refreshInFlight) return;
+      const cleanQuery = String(customQuery || "").trim().slice(0, 120);
       const token = getSavedToken();
       if (!token) {
+        pendingSearch = cleanQuery ? { query: cleanQuery, days: customDays } : null;
         syncTokenUi();
         document.getElementById("tokenPanel").hidden = false;
         document.getElementById("tokenInput").focus();
@@ -1239,17 +1390,27 @@ HTML_TEMPLATE = r"""<!doctype html>
       }
 
       refreshInFlight = true;
-      const btn = document.getElementById("refreshNowBtn");
-      btn.disabled = true;
-      btn.textContent = "↻ Refreshing…";
+      const refreshBtn = document.getElementById("refreshNowBtn");
+      const searchBtn = document.getElementById("liveSearchBtn");
+      refreshBtn.disabled = true;
+      searchBtn.disabled = true;
+      refreshBtn.textContent = "↻ Refreshing…";
+      if (cleanQuery) searchBtn.textContent = "Scraping…";
       document.getElementById("tokenPanel").hidden = true;
-      showBanner("Sending refresh request to GitHub…");
+      showBanner(
+        cleanQuery
+          ? `Sending live search for "${cleanQuery}" to GitHub…`
+          : "Sending refresh request to GitHub…"
+      );
 
       const prevGeneratedAt = DATA.generated_at;
       const startedMs = Date.now();
       const workflow = DATA.workflow || "daily_news.yml";
       const branch = DATA.branch || "main";
       const url = `https://api.github.com/repos/${DATA.repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+      const payload = cleanQuery
+        ? { ref: branch, inputs: { custom_query: cleanQuery, custom_days: String(customDays || 7) } }
+        : { ref: branch };
 
       try {
         const resp = await fetch(url, {
@@ -1260,11 +1421,11 @@ HTML_TEMPLATE = r"""<!doctype html>
             "X-GitHub-Api-Version": "2022-11-28",
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ ref: branch }),
+          body: JSON.stringify(payload),
         });
 
         if (resp.status === 204) {
-          await pollForUpdatedBriefing(prevGeneratedAt, startedMs);
+          await pollForUpdatedBriefing(prevGeneratedAt, startedMs, cleanQuery);
         } else if (resp.status === 401 || resp.status === 403) {
           showBanner(
             "GitHub rejected the token — check it hasn't expired and has Actions: Read and write permission.",
@@ -1272,6 +1433,11 @@ HTML_TEMPLATE = r"""<!doctype html>
           );
           syncTokenUi();
           document.getElementById("tokenPanel").hidden = false;
+        } else if (resp.status === 422 && cleanQuery) {
+          showBanner(
+            "Update .github/workflows/daily_news.yml on GitHub first so it accepts live search inputs (HTTP 422).",
+            "err"
+          );
         } else {
           let detail = `HTTP ${resp.status}`;
           try {
@@ -1284,8 +1450,10 @@ HTML_TEMPLATE = r"""<!doctype html>
         showBanner(`Network error contacting GitHub: ${err.message}`, "err");
       } finally {
         refreshInFlight = false;
-        btn.disabled = false;
-        btn.textContent = "↻ Refresh Now";
+        refreshBtn.disabled = false;
+        searchBtn.disabled = false;
+        refreshBtn.textContent = "↻ Refresh Now";
+        searchBtn.textContent = "Scrape Topic";
       }
     }
 
@@ -1530,6 +1698,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       const hasRepo = Boolean(DATA.repo);
       document.getElementById("refreshNowBtn").hidden = !hasRepo;
       document.getElementById("tokenSettingsBtn").hidden = !hasRepo;
+      document.getElementById("liveSearchBox").hidden = !hasRepo;
       syncTokenUi();
 
       const savedArr = getSavedClusters();
@@ -1553,11 +1722,18 @@ HTML_TEMPLATE = r"""<!doctype html>
         const cnt = t === "All"
           ? allClusters.length
           : allClusters.filter((c) => (c.topics || [c.primary_topic]).includes(t)).length;
+        const isCustom = Boolean(DATA.custom_topic && t === DATA.custom_topic);
+        const cls = [
+          "pill-btn",
+          isCustom ? "custom-pill" : "",
+          t === appState.topic ? "active" : "",
+        ].filter(Boolean).join(" ");
+        const label = isCustom ? `🔍 ${t} (${cnt})` : `${t} (${cnt})`;
         return el("button", {
           type: "button",
-          class: t === appState.topic ? "pill-btn active" : "pill-btn",
+          class: cls,
           onclick: () => { appState.topic = t; render(); },
-        }, `${t} (${cnt})`);
+        }, label);
       });
       document.getElementById("topicPills").replaceChildren(...pillNodes);
 
@@ -1567,7 +1743,10 @@ HTML_TEMPLATE = r"""<!doctype html>
         `Showing ${filtered.length} of ${allClusters.length} stories · ${appState.user.readStories.length} marked read`;
       const listEl = document.getElementById("storiesList");
       if (filtered.length === 0) {
-        listEl.replaceChildren(el("div", { class: "empty" }, "No stories match your current filters."));
+        const emptyMsg = DATA.custom_topic && appState.topic === DATA.custom_topic
+          ? `No paywall-free articles matched "${DATA.custom_query}" in the last ${DATA.custom_days || 7} days. Try broader keywords or switch to 14 days.`
+          : "No stories match your current filters.";
+        listEl.replaceChildren(el("div", { class: "empty" }, emptyMsg));
       } else {
         listEl.replaceChildren(...filtered.map((c) => buildCard(c, false)));
       }
@@ -1591,7 +1770,17 @@ HTML_TEMPLATE = r"""<!doctype html>
 
     document.getElementById("tabBriefing").addEventListener("click", () => { appState.view = "briefing"; render(); });
     document.getElementById("tabSaved").addEventListener("click", () => { appState.view = "saved"; render(); });
-    document.getElementById("refreshNowBtn").addEventListener("click", triggerOneTapRefresh);
+    document.getElementById("refreshNowBtn").addEventListener("click", () => triggerOneTapRefresh());
+    document.getElementById("liveSearchForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const q = document.getElementById("liveSearchInput").value.trim();
+      const days = Number(document.getElementById("liveSearchDays").value) || 7;
+      if (!q) {
+        showBanner("Type a topic or place into the Live News Scrape box first.", "err");
+        return;
+      }
+      triggerOneTapRefresh(q, days);
+    });
     document.getElementById("tokenSettingsBtn").addEventListener("click", () => {
       const panel = document.getElementById("tokenPanel");
       syncTokenUi();
@@ -1610,7 +1799,10 @@ HTML_TEMPLATE = r"""<!doctype html>
       setSavedToken(val);
       inp.value = "";
       syncTokenUi();
-      triggerOneTapRefresh();
+      const next = pendingSearch;
+      pendingSearch = null;
+      if (next && next.query) triggerOneTapRefresh(next.query, next.days);
+      else triggerOneTapRefresh();
     });
     document.getElementById("clearTokenBtn").addEventListener("click", () => {
       setSavedToken("");
@@ -1681,7 +1873,11 @@ HTML_TEMPLATE = r"""<!doctype html>
 
 
 def main() -> None:
-    print("Scraping all 10 paywall-free news topics...")
+    custom_q = os.environ.get("CUSTOM_QUERY", "").strip()
+    if custom_q:
+        print(f"Scraping 10 default topics + live search for '{custom_q}'...")
+    else:
+        print("Scraping all 10 paywall-free news topics...")
     data = build_briefing_data()
     stats = data["stats"]
     print(
