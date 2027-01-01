@@ -638,11 +638,16 @@ def build_briefing_data() -> dict:
     failed = [s for s in statuses if not s["ok"]]
     now_iso = datetime.now(timezone.utc).isoformat()
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    actions_url = f"https://github.com/{repo}/actions/workflows/daily_news.yml" if repo else ""
+    branch = os.environ.get("GITHUB_REF_NAME", "main").strip() or "main"
+    workflow = "daily_news.yml"
+    actions_url = f"https://github.com/{repo}/actions/workflows/{workflow}" if repo else ""
 
     return {
         "generated_at": now_iso,
         "topic_order": list(DEFAULT_TOPICS.keys()),
+        "repo": repo,
+        "branch": branch,
+        "workflow": workflow,
         "actions_url": actions_url,
         "stats": {
             "feeds_total": len(statuses),
@@ -756,6 +761,75 @@ HTML_TEMPLATE = r"""<!doctype html>
       cursor: pointer;
     }
     .hero-btn:hover { background: rgba(255, 255, 255, 0.22); }
+    .hero-btn:disabled { opacity: 0.65; cursor: wait; }
+    .hero-btn.icon-btn { padding: 8px 11px; }
+
+    .refresh-banner {
+      background: var(--accent-soft);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      font-size: 0.88rem;
+      font-weight: 500;
+    }
+    .refresh-banner.is-ok {
+      background: var(--multi-bg);
+      border-color: var(--multi-text);
+      color: var(--multi-text);
+    }
+    .refresh-banner.is-err {
+      background: var(--save-bg);
+      border-color: var(--save-text);
+      color: var(--save-text);
+    }
+
+    .token-panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 16px;
+    }
+    .token-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .token-help {
+      margin: 0 0 10px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .token-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .token-row input {
+      flex: 1;
+      min-width: 200px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card-sub);
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    .token-meta {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    .token-meta a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    .token-meta a:hover { text-decoration: underline; }
 
     .view-tabs {
       display: flex;
@@ -1016,8 +1090,32 @@ HTML_TEMPLATE = r"""<!doctype html>
         <div class="hero-sub" id="heroSub">Paywall-free UK news · Verbatim summaries</div>
       </div>
       <div class="hero-actions">
+        <button type="button" class="hero-btn" id="refreshNowBtn" hidden>↻ Refresh Now</button>
+        <button type="button" class="hero-btn icon-btn" id="tokenSettingsBtn" title="Refresh token settings" aria-label="Refresh token settings" hidden>⚙</button>
         <button type="button" class="hero-btn" id="downloadHtmlBtn">Download HTML</button>
-        <a class="hero-btn" id="refreshGithubLink" href="#" target="_blank" rel="noopener noreferrer" hidden>Refresh via GitHub ↗</a>
+      </div>
+    </div>
+
+    <div class="refresh-banner" id="refreshBanner" role="status" aria-live="polite" hidden></div>
+
+    <div class="token-panel" id="tokenPanel" hidden>
+      <div class="token-head">
+        <strong>One-Tap Refresh Setup</strong>
+        <button type="button" class="act-btn" id="closeTokenBtn">✕ Close</button>
+      </div>
+      <p class="token-help">
+        Paste a GitHub <strong>Fine-grained personal access token</strong> limited to your
+        <code>Daily-news</code> repository with <strong>Actions: Read and write</strong> permission.
+        It stays privately in this browser only and lets you trigger a fresh scrape in one tap.
+      </p>
+      <div class="token-row">
+        <input type="password" id="tokenInput" placeholder="github_pat_…" autocomplete="off" spellcheck="false" aria-label="GitHub token" />
+        <button type="button" class="tool-btn" id="saveTokenBtn">Save &amp; Refresh</button>
+        <button type="button" class="tool-btn" id="clearTokenBtn" hidden>Remove Token</button>
+      </div>
+      <div class="token-meta">
+        <span id="tokenStateText">No token saved on this device yet.</span>
+        <a id="refreshGithubLink" href="#" target="_blank" rel="noopener noreferrer" hidden>Open GitHub Actions ↗</a>
       </div>
     </div>
 
@@ -1059,8 +1157,137 @@ HTML_TEMPLATE = r"""<!doctype html>
 
   <script id="briefing-data" type="application/json">__BRIEFING_JSON__</script>
   <script>
-    const DATA = JSON.parse(document.getElementById("briefing-data").textContent);
+    let DATA = JSON.parse(document.getElementById("briefing-data").textContent);
     const STORAGE_KEY = "dnr_github_pages_state_v1";
+    const TOKEN_KEY = "dnr_github_refresh_token_v1";
+    let refreshInFlight = false;
+
+    function getSavedToken() {
+      try { return (localStorage.getItem(TOKEN_KEY) || "").trim(); } catch { return ""; }
+    }
+
+    function setSavedToken(tok) {
+      try {
+        const clean = (tok || "").trim();
+        if (clean) localStorage.setItem(TOKEN_KEY, clean);
+        else localStorage.removeItem(TOKEN_KEY);
+      } catch {}
+    }
+
+    function showBanner(msg, tone = "") {
+      const box = document.getElementById("refreshBanner");
+      if (!msg) {
+        box.hidden = true;
+        box.textContent = "";
+        box.className = "refresh-banner";
+        return;
+      }
+      box.textContent = msg;
+      box.className = tone ? `refresh-banner is-${tone}` : "refresh-banner";
+      box.hidden = false;
+    }
+
+    function syncTokenUi() {
+      const hasToken = Boolean(getSavedToken());
+      document.getElementById("clearTokenBtn").hidden = !hasToken;
+      document.getElementById("tokenStateText").textContent = hasToken
+        ? "Token saved privately on this device. Tap ↻ Refresh Now anytime."
+        : "No token saved on this device yet.";
+    }
+
+    async function pollForUpdatedBriefing(prevGeneratedAt, startedMs) {
+      const maxWaitMs = 210000;
+      while (Date.now() - startedMs < maxWaitMs) {
+        const secs = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+        showBanner(`Scrape running on GitHub… (${secs}s) — new headlines will appear automatically.`);
+        await new Promise((r) => setTimeout(r, 5000));
+        try {
+          const res = await fetch(`./briefing.json?t=${Date.now()}`, { cache: "no-store" });
+          if (res.ok) {
+            const fresh = await res.json();
+            if (fresh && fresh.generated_at && fresh.generated_at !== prevGeneratedAt) {
+              DATA = fresh;
+              render();
+              showBanner(
+                `✓ Briefing updated (${fmtUk(fresh.generated_at)}) — ${fresh.stats?.stories_count || 0} stories loaded.`,
+                "ok"
+              );
+              return true;
+            }
+          }
+        } catch {}
+      }
+      showBanner(
+        "GitHub is taking a little longer than usual. Wait a few seconds and reload the page.",
+        "err"
+      );
+      return false;
+    }
+
+    async function triggerOneTapRefresh() {
+      if (refreshInFlight) return;
+      const token = getSavedToken();
+      if (!token) {
+        syncTokenUi();
+        document.getElementById("tokenPanel").hidden = false;
+        document.getElementById("tokenInput").focus();
+        return;
+      }
+      if (!DATA.repo) {
+        showBanner("Repository info missing — run the workflow once on GitHub first.", "err");
+        return;
+      }
+
+      refreshInFlight = true;
+      const btn = document.getElementById("refreshNowBtn");
+      btn.disabled = true;
+      btn.textContent = "↻ Refreshing…";
+      document.getElementById("tokenPanel").hidden = true;
+      showBanner("Sending refresh request to GitHub…");
+
+      const prevGeneratedAt = DATA.generated_at;
+      const startedMs = Date.now();
+      const workflow = DATA.workflow || "daily_news.yml";
+      const branch = DATA.branch || "main";
+      const url = `https://api.github.com/repos/${DATA.repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+
+      try {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Accept": "application/vnd.github+json",
+            "Authorization": `Bearer ${token}`,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ref: branch }),
+        });
+
+        if (resp.status === 204) {
+          await pollForUpdatedBriefing(prevGeneratedAt, startedMs);
+        } else if (resp.status === 401 || resp.status === 403) {
+          showBanner(
+            "GitHub rejected the token — check it hasn't expired and has Actions: Read and write permission.",
+            "err"
+          );
+          syncTokenUi();
+          document.getElementById("tokenPanel").hidden = false;
+        } else {
+          let detail = `HTTP ${resp.status}`;
+          try {
+            const errBody = await resp.json();
+            if (errBody && errBody.message) detail += `: ${errBody.message}`;
+          } catch {}
+          showBanner(`Could not start scrape (${detail}).`, "err");
+        }
+      } catch (err) {
+        showBanner(`Network error contacting GitHub: ${err.message}`, "err");
+      } finally {
+        refreshInFlight = false;
+        btn.disabled = false;
+        btn.textContent = "↻ Refresh Now";
+      }
+    }
 
     function loadUserState() {
       try {
@@ -1300,6 +1527,10 @@ HTML_TEMPLATE = r"""<!doctype html>
         ghLink.href = DATA.actions_url;
         ghLink.hidden = false;
       }
+      const hasRepo = Boolean(DATA.repo);
+      document.getElementById("refreshNowBtn").hidden = !hasRepo;
+      document.getElementById("tokenSettingsBtn").hidden = !hasRepo;
+      syncTokenUi();
 
       const savedArr = getSavedClusters();
       const tabBriefing = document.getElementById("tabBriefing");
@@ -1360,6 +1591,32 @@ HTML_TEMPLATE = r"""<!doctype html>
 
     document.getElementById("tabBriefing").addEventListener("click", () => { appState.view = "briefing"; render(); });
     document.getElementById("tabSaved").addEventListener("click", () => { appState.view = "saved"; render(); });
+    document.getElementById("refreshNowBtn").addEventListener("click", triggerOneTapRefresh);
+    document.getElementById("tokenSettingsBtn").addEventListener("click", () => {
+      const panel = document.getElementById("tokenPanel");
+      syncTokenUi();
+      panel.hidden = !panel.hidden;
+    });
+    document.getElementById("closeTokenBtn").addEventListener("click", () => {
+      document.getElementById("tokenPanel").hidden = true;
+    });
+    document.getElementById("saveTokenBtn").addEventListener("click", () => {
+      const inp = document.getElementById("tokenInput");
+      const val = inp.value.trim();
+      if (!val) {
+        showBanner("Paste your GitHub token into the box first.", "err");
+        return;
+      }
+      setSavedToken(val);
+      inp.value = "";
+      syncTokenUi();
+      triggerOneTapRefresh();
+    });
+    document.getElementById("clearTokenBtn").addEventListener("click", () => {
+      setSavedToken("");
+      syncTokenUi();
+      showBanner("Token removed from this browser.");
+    });
     document.getElementById("searchInput").addEventListener("input", (e) => { appState.query = e.target.value; render(); });
     document.getElementById("multiOnly").addEventListener("change", (e) => { appState.multiOnly = e.target.checked; render(); });
     document.getElementById("strictCalm").addEventListener("change", (e) => { appState.strictCalm = e.target.checked; render(); });
@@ -1401,9 +1658,9 @@ HTML_TEMPLATE = r"""<!doctype html>
         };
         persistUserState(appState.user);
         render();
-        alert("Backup restored!");
+        showBanner("✓ Backup restored!", "ok");
       } catch (err) {
-        alert("Could not read backup JSON: " + err.message);
+        showBanner("Could not read backup JSON: " + err.message, "err");
       } finally {
         restoreInput.value = "";
       }
