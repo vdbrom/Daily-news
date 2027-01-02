@@ -10,6 +10,7 @@ import calendar
 import concurrent.futures
 import html
 import json
+import math
 import os
 import re
 import time
@@ -20,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 import feedparser
 import requests
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 # ==============================================================================
@@ -30,10 +31,39 @@ from sklearn.metrics.pairwise import cosine_similarity
 UK_TZ = ZoneInfo("Europe/London")
 DEFAULT_LOOKBACK_HOURS = 48
 FETCH_TIMEOUT_SEC = 12
-MAX_ITEMS_PER_FEED = 35
-MAX_WORKERS = 12
+MAX_ITEMS_PER_FEED = 50
+MAX_WORKERS = 14
 USER_AGENT = "DailyNewsBriefingBot/1.0 (Personal UK RSS Reader)"
 OUTPUT_DIR = Path("site")
+
+# Editor-curated front-page feeds checked purely for ranking signals (top 15
+# entries each). Stories that already appear in your 10 topics get a boost and
+# a subtle "Front page" badge without pulling unrelated TV/sport into the feed.
+FRONTPAGE_FEEDS = [
+    {"name": "BBC News", "url": "https://feeds.bbci.co.uk/news/rss.xml"},
+    {"name": "The Guardian", "url": "https://www.theguardian.com/uk/rss"},
+]
+FRONTPAGE_TOP_N = 15
+
+# Gentle topic weight used only in the default "Top stories first" sort so
+# global crises aren't automatically buried beneath copy-paste domestic gossip.
+TOPIC_PRIORITY_BOOST = {
+    "World Events": 2.0,
+    "World Defence": 2.0,
+    "UK Defence": 1.6,
+    "UK": 0.6,
+    "Science & Tech": 0.4,
+    "Education": 0.4,
+}
+
+# Generic newsroom words excluded during clustering so phrases like "live
+# updates" or "latest report" don't merge unrelated headlines together.
+NEWSROOM_STOP_WORDS = {
+    "analysis", "breaking", "exclusive", "explained", "follow", "latest",
+    "live", "news", "read", "report", "reported", "reportedly", "reports",
+    "said", "say", "says", "story", "today", "update", "updated", "updates",
+    "video", "watch", "world",
+}
 
 # Topics kept isolated during TF-IDF headline clustering so a national headline
 # (e.g. "New Year Honours", "GCSE results", "Storm...") cannot merge with and
@@ -242,13 +272,22 @@ DEFAULT_TOPICS = {
     ],
     "World Events": [
         {"name": "BBC World", "priority": 1, "url": "https://feeds.bbci.co.uk/news/world/rss.xml"},
+        {"name": "BBC Middle East", "priority": 1, "url": "https://feeds.bbci.co.uk/news/world/middle_east/rss.xml"},
         {
-            "name": "AP News",
+            "name": "AP World Wire",
             "priority": 1,
             "is_gnews": True,
-            "url": "https://news.google.com/rss/search?q=site:apnews.com+when:2d&hl=en-GB&gl=GB&ceid=GB:en",
+            "url": (
+                "https://news.google.com/rss/search?"
+                "q=site:apnews.com+(world+OR+war+OR+military+OR+conflict+OR+strikes+OR+missile+"
+                "OR+sanctions+OR+summit+OR+election+OR+crisis+OR+talks+OR+NATO+OR+UN+"
+                "OR+Iran+OR+Israel+OR+Gaza+OR+Ukraine+OR+Russia+OR+China)+when:2d"
+                "&hl=en-GB&gl=GB&ceid=GB:en"
+            ),
         },
+        {"name": "Sky News World", "priority": 2, "url": "https://feeds.skynews.com/feeds/rss/world.xml"},
         {"name": "The Guardian World", "priority": 2, "url": "https://www.theguardian.com/world/rss"},
+        {"name": "The Guardian Middle East", "priority": 2, "url": "https://www.theguardian.com/world/middleeast/rss"},
         {"name": "France 24", "priority": 3, "url": "https://www.france24.com/en/rss"},
         {"name": "Al Jazeera", "priority": 3, "url": "https://www.aljazeera.com/xml/rss/all.xml"},
         {"name": "DW English", "priority": 3, "url": "https://rss.dw.com/xml/rss-en-all"},
@@ -339,6 +378,43 @@ WP_FOOTER_RE = re.compile(
     re.I | re.S,
 )
 
+# Acronyms kept out of the ALL-CAPS clickbait penalty
+ALLOWED_ACRONYMS = {
+    "NATO", "OPEC", "NASA", "UEFA", "FIFA", "OFCOM", "FTSE", "NHS", "BBC",
+    "ITV", "GDPR", "EFL", "MOD", "RAF", "AWE", "STEM", "GCSE", "OFSTED",
+    "AUKUS", "UNHCR", "WHO", "COP", "AI", "UK", "US", "EU", "UN", "F1",
+}
+
+# High-precision signals for major geopolitical/crisis events (no AI guessing)
+MAJOR_EVENT_RE = re.compile(
+    r"\b(?:"
+    r"airstrikes?|air\s+strikes?|missile\s+strikes?|drone\s+strikes?|"
+    r"ballistic\s+missiles?|missiles?|bombing|bombed|shelling|warplanes?|fighter\s+jets?|"
+    r"invasion|invades?|invaded|ceasefire|nuclear|warhead|retaliation|retaliatory|"
+    r"assassination|assassinated|coup|hostages?|casualties|sanctions|blockade|embargo|"
+    r"state\s+of\s+emergency|martial\s+law|mass\s+evacuation|evacuat(?:e|es|ed|ing|ion)|"
+    r"supreme\s+leader|strait\s+of\s+hormuz|red\s+sea|article\s+5|terror(?:ist)?\s+attack|"
+    r"military\s+operation|earthquake|tsunami|volcanic\s+eruption|hurricane|typhoon|famine|pandemic|"
+    r"at\s+war|full[-\s]scale\s+war|war\s+(?:in|with|against|between|escalat\w*|reignit\w*|breaks?\s+out)|"
+    r"reignit\w*\s+(?:[a-z]+\s+)?war|"
+    r"(?:iran|iranian|tehran|israel|israeli|gaza|ukraine|ukrainian|russia|russian|taiwan|korea|nato|syria|lebanon|yemen|sudan)"
+    r"(?:\s+\w+){0,5}\s+(?:strikes?|attack\w*|missile\w*|bomb\w*|war|troops|military|kill\w*|target\w*|deploy\w*|sanctions?|crisis)"
+    r")\b",
+    re.I,
+)
+
+# Light/personal/entertainment headlines gently nudged lower in the default sort
+# (never applied to major events or isolated specialist/positive/local topics)
+LIGHT_NEWS_RE = re.compile(
+    r"\b(?:"
+    r"marries|married|marriage|wedding|engaged\s+to|engagement|"
+    r"baby\s+(?:boy|girl|bump)|pregnant|pregnancy|divorces?|splits?\s+from|dating|"
+    r"strictly|traitors|love\s+island|bake\s+off|eastenders|coronation\s+street|emmerdale|"
+    r"crossword|horoscope|celebrity|red\s+carpet|reality\s+tv"
+    r")\b",
+    re.I,
+)
+
 
 def clean_html_text(raw: str) -> str:
     if not raw:
@@ -393,14 +469,15 @@ def canonicalize_url(raw: str) -> str:
 def clickbait_penalty(title: str) -> int:
     low = title.lower().strip()
     score = 0
+    # Avoid penalising calm BBC/Guardian explainers like "What we know about..."
     if re.match(
-        r"^(here'?s|why |how |what |this is |watch:|revealed:|explained:|look:|shock:)",
+        r"^(here'?s\s+(?:why|how|what)|this is (?:why|how)|watch:|revealed:|look:|shock:)",
         low,
     ):
         score += 2
     if re.search(
-        r"(you need to know|everything we know|won'?t believe|what we know so far|"
-        r"\bslams\b|\bblasts\b|\berupts\b|\bmeltdown\b|\bdestroys\b|\bfury\b|\bshocks?\b)",
+        r"(you need to know|won'?t believe|\bslams\b|\bblasts\b|\berupts\b|"
+        r"\bmeltdown\b|\bdestroys\b|\bfury\b|\bshocks?\b)",
         low,
     ):
         score += 2
@@ -417,6 +494,27 @@ def clickbait_penalty(title: str) -> int:
 def make_story_id(lead_url: str, title: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:64]
     canon = canonicalize_url(lead_url)
+    return f"{slug}::{canon}" if slug else canon
+
+
+def lookup_url_key(raw: str) -> str:
+    """Normalise bbc.co.uk/bbc.com and CMP tracking strictly for front-page matching."""
+    canon = canonicalize_url(raw)
+    try:
+        parsed = urlparse(canon)
+        kept = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+            if k.lower() != "cmp"
+        ]
+        host = parsed.netloc
+        if host == "bbc.co.uk":
+            host = "bbc.com"
+        return urlunparse(("", host, parsed.path, "", urlencode(kept), ""))
+    except Exception:
+        return canon
+
+
 # Strips outlet self-references and foreign possessives like "Indonesia's Ministry
 # of Defence" / "Ukraine's MoD" so UK Defence Journal's British spelling does not
 # keep global defence stories pinned inside UK Defence.
@@ -459,9 +557,96 @@ def is_uk_defence_article(title: str, description: str = "") -> bool:
     )
 
 
+def compute_importance_score(
+    title: str,
+    summary: str,
+    topics: list[str],
+    source_count: int,
+    latest_ts: float | None,
+    lead_penalty: int,
+    frontpage_hits: int,
+    frontpage_best_rank: int | None,
+    now_ts: float,
+    isolated_topics: set[str],
+) -> tuple[float, bool]:
+    """Return (importance_score, is_major_event) using transparent, deterministic rules."""
+    # Diminishing returns on outlet count so 4 identical UK copy-paste stories
+    # don't automatically dwarf a major global event with varied headlines.
+    score = 2.0 + 3.2 * math.log(max(1, source_count))
+
+    # Editor-curated front-page placement from BBC News / The Guardian
+    if frontpage_hits >= 1:
+        score += 3.0 + (1.5 if frontpage_hits >= 2 else 0.0)
+        if frontpage_best_rank is not None:
+            score += max(0.0, (11 - frontpage_best_rank) * 0.18)
+
+    # Gentle baseline lift for world & defence topics
+    topic_set = set(topics)
+    score += max((TOPIC_PRIORITY_BOOST.get(t, 0.0) for t in topics), default=0.0)
+
+    # Major-event & light-news adjustments (skip isolated local/sport/positive tabs)
+    is_isolated_only = bool(topic_set) and topic_set.issubset(isolated_topics)
+    is_major = False
+    if not is_isolated_only:
+        hits = {m.lower() for m in MAJOR_EVENT_RE.findall(f"{title} {summary}")}
+        if len(hits) >= 2:
+            score += 4.5
+            is_major = True
+        elif len(hits) == 1:
+            score += 3.0
+            is_major = True
+        elif LIGHT_NEWS_RE.search(title):
+            score -= 3.5
+
+    # Recency balance so fresh overnight breaking news overtakes older stories
+    if latest_ts:
+        age_hours = max(0.0, (now_ts - latest_ts) / 3600.0)
+        if age_hours <= 6:
+            score += 2.5
+        elif age_hours <= 12:
+            score += 1.5
+        elif age_hours <= 24:
+            score += 0.6
+        elif age_hours > 96:
+            score -= 3.0
+        elif age_hours > 48:
+            score -= 1.5
+
+    score -= 0.6 * lead_penalty
+    return round(score, 2), is_major
+
+
 # ==============================================================================
 # 3. PARALLEL FEED FETCHING & TF-IDF CLUSTERING
 # ==============================================================================
+
+
+def fetch_frontpage_ranks(feed_cfg: dict) -> dict[str, tuple[int, str]]:
+    """Grab editor-ordered top stories from a front-page RSS feed for ranking."""
+    name = feed_cfg["name"]
+    url = feed_cfg["url"]
+    ranks: dict[str, tuple[int, str]] = {}
+    try:
+        resp = requests.get(
+            url,
+            timeout=FETCH_TIMEOUT_SEC,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9",
+            },
+        )
+        resp.raise_for_status()
+        parsed = feedparser.parse(resp.content)
+        for pos, entry in enumerate((parsed.entries or [])[:FRONTPAGE_TOP_N], start=1):
+            link = safe_url(entry.get("link", ""))
+            if not link:
+                continue
+            key = lookup_url_key(link)
+            if key not in ranks:
+                ranks[key] = (pos, name)
+    except Exception:
+        pass
+    return ranks
 
 
 def fetch_single_feed(feed_cfg: dict) -> tuple[list[dict], dict]:
@@ -600,9 +785,10 @@ def build_custom_search_feeds(
 
 def cluster_articles_tfidf(
     articles: list[dict],
-    same_topic_threshold: float = 0.38,
-    cross_topic_threshold: float = 0.56,
+    same_topic_threshold: float = 0.34,
+    cross_topic_threshold: float = 0.48,
     extra_isolated: set[str] | None = None,
+    frontpage_map: dict[str, tuple[int, set[str]]] | None = None,
 ) -> list[dict]:
     if not articles:
         return []
@@ -628,22 +814,29 @@ def cluster_articles_tfidf(
         key=lambda a: (a["penalty"], a["priority"], -(a["published_ts"] or 0))
     )
 
+    isolated_topics = ISOLATED_TOPICS | (extra_isolated or set())
     groups: list[list[dict]] = []
     if len(unique_articles) == 1:
         groups = [unique_articles]
     else:
         try:
+            # Weight headlines 2x and include short summaries so differently worded
+            # breaking reports (e.g. "Iran" vs "Tehran") still cluster cleanly.
+            combined_texts = [
+                f"{a['title']} {a['title']} {a['summary'][:200]}"
+                for a in unique_articles
+            ]
+            stop_list = sorted(ENGLISH_STOP_WORDS | NEWSROOM_STOP_WORDS)
             vectorizer = TfidfVectorizer(
-                stop_words="english",
+                stop_words=stop_list,
                 ngram_range=(1, 2),
                 min_df=1,
                 sublinear_tf=True,
                 token_pattern=r"(?u)\b[a-zA-Z0-9]{2,}\b",
             )
-            matrix = vectorizer.fit_transform([a["title"] for a in unique_articles])
+            matrix = vectorizer.fit_transform(combined_texts)
             sim_matrix = cosine_similarity(matrix)
 
-            isolated_topics = ISOLATED_TOPICS | (extra_isolated or set())
             seed_indices: list[int] = []
             for idx, art in enumerate(unique_articles):
                 art_topics = set(art["topics"])
@@ -676,6 +869,8 @@ def cluster_articles_tfidf(
             groups = [[a] for a in unique_articles]
 
     clusters = []
+    fp_lookup = frontpage_map or {}
+    now_ts = time.time()
     for grp in groups:
         grp.sort(
             key=lambda a: (
@@ -687,9 +882,33 @@ def cluster_articles_tfidf(
         )
         lead = grp[0]
         summary_carrier = next((a for a in grp if a["summary"]), None)
+        summary_text = summary_carrier["summary"] if summary_carrier else ""
         unique_sources = list(dict.fromkeys(a["source"] for a in grp))
         topics = list(dict.fromkeys(t for a in grp for t in a["topics"]))
         latest_ts = max((a["published_ts"] or 0 for a in grp), default=0) or None
+
+        fp_sources: set[str] = set()
+        fp_best_rank: int | None = None
+        for a in grp:
+            hit = fp_lookup.get(lookup_url_key(a["url"]))
+            if hit:
+                rank, hit_sources = hit
+                fp_sources.update(hit_sources)
+                if fp_best_rank is None or rank < fp_best_rank:
+                    fp_best_rank = rank
+
+        importance_score, is_major = compute_importance_score(
+            title=lead["title"],
+            summary=summary_text,
+            topics=topics,
+            source_count=len(unique_sources),
+            latest_ts=latest_ts,
+            lead_penalty=lead["penalty"],
+            frontpage_hits=len(fp_sources),
+            frontpage_best_rank=fp_best_rank,
+            now_ts=now_ts,
+            isolated_topics=isolated_topics,
+        )
 
         clusters.append(
             {
@@ -697,13 +916,17 @@ def cluster_articles_tfidf(
                 "title": lead["title"],
                 "lead_source": lead["source"],
                 "lead_penalty": lead["penalty"],
-                "summary": summary_carrier["summary"] if summary_carrier else "",
+                "summary": summary_text,
                 "summary_source": summary_carrier["source"] if summary_carrier else "",
                 "primary_topic": topics[0],
                 "topics": topics,
                 "source_count": len(unique_sources),
                 "article_count": len(grp),
                 "latest_ts": latest_ts,
+                "frontpage_hits": len(fp_sources),
+                "frontpage_sources": sorted(fp_sources),
+                "major_event": is_major,
+                "importance_score": importance_score,
                 "articles": [
                     {
                         "title": a["title"],
@@ -719,7 +942,12 @@ def cluster_articles_tfidf(
         )
 
     clusters.sort(
-        key=lambda c: (-c["source_count"], -(c["latest_ts"] or 0), c["lead_penalty"])
+        key=lambda c: (
+            -c["importance_score"],
+            -c["source_count"],
+            -(c["latest_ts"] or 0),
+            c["lead_penalty"],
+        )
     )
     return clusters
 
@@ -744,15 +972,29 @@ def build_briefing_data() -> dict:
 
     all_articles = []
     statuses = []
+    frontpage_map: dict[str, tuple[int, set[str]]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = [pool.submit(fetch_single_feed, cfg) for cfg in feed_list]
-        for fut in concurrent.futures.as_completed(futures):
+        feed_futures = [pool.submit(fetch_single_feed, cfg) for cfg in feed_list]
+        fp_futures = [pool.submit(fetch_frontpage_ranks, cfg) for cfg in FRONTPAGE_FEEDS]
+        for fut in concurrent.futures.as_completed(feed_futures):
             arts, st = fut.result()
             all_articles.extend(arts)
             statuses.append(st)
+        for fut in concurrent.futures.as_completed(fp_futures):
+            for key, (rank, src_name) in fut.result().items():
+                if key not in frontpage_map:
+                    frontpage_map[key] = (rank, {src_name})
+                else:
+                    old_rank, old_srcs = frontpage_map[key]
+                    old_srcs.add(src_name)
+                    frontpage_map[key] = (min(old_rank, rank), old_srcs)
 
     extra_isolated = {custom_topic} if custom_topic else set()
-    clusters = cluster_articles_tfidf(all_articles, extra_isolated=extra_isolated)
+    clusters = cluster_articles_tfidf(
+        all_articles,
+        extra_isolated=extra_isolated,
+        frontpage_map=frontpage_map,
+    )
     failed = [s for s in statuses if not s["ok"]]
     now_iso = datetime.now(timezone.utc).isoformat()
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
@@ -1088,6 +1330,14 @@ HTML_TEMPLATE = r"""<!doctype html>
       color: var(--text);
       font-size: 0.92rem;
     }
+    .filter-row select {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card);
+      color: var(--text);
+      font-size: 0.85rem;
+    }
     .chk {
       display: inline-flex;
       align-items: center;
@@ -1163,6 +1413,11 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
     .badge.topic { background: var(--accent-soft); color: var(--accent); }
     .badge.multi { background: var(--multi-bg); color: var(--multi-text); }
+    .badge.frontpage {
+      background: var(--card-sub);
+      border: 1px solid var(--accent);
+      color: var(--accent);
+    }
     .badge.read-tag { opacity: 0.85; }
 
     .card-actions {
@@ -1335,6 +1590,11 @@ HTML_TEMPLATE = r"""<!doctype html>
         <div class="topic-pills" id="topicPills"></div>
         <div class="filter-row">
           <input type="search" id="searchInput" placeholder="Filter headlines, summaries, or outlets…" aria-label="Filter stories" />
+          <select id="sortSelect" aria-label="Sort stories">
+            <option value="importance" selected>Top stories first</option>
+            <option value="outlets">Most outlets</option>
+            <option value="newest">Newest first</option>
+          </select>
           <label class="chk"><input type="checkbox" id="multiOnly" /> Multi-source only</label>
           <label class="chk"><input type="checkbox" id="strictCalm" /> Strict anti-clickbait</label>
           <label class="chk"><input type="checkbox" id="hideRead" /> Hide read</label>
@@ -1567,6 +1827,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       view: "briefing",
       topic: DATA.custom_topic || "All",
       query: "",
+      sortBy: "importance",
       multiOnly: false,
       strictCalm: false,
       hideRead: false,
@@ -1618,7 +1879,7 @@ HTML_TEMPLATE = r"""<!doctype html>
     function getFilteredClusters() {
       const readSet = new Set(appState.user.readStories);
       const q = appState.query.trim().toLowerCase();
-      return (DATA.clusters || []).filter((c) => {
+      const filtered = (DATA.clusters || []).filter((c) => {
         if (appState.topic !== "All" && !(c.topics || [c.primary_topic]).includes(appState.topic)) return false;
         if (appState.multiOnly && (c.source_count || 1) < 2) return false;
         if (appState.strictCalm && (c.lead_penalty || 0) > 0) return false;
@@ -1632,6 +1893,22 @@ HTML_TEMPLATE = r"""<!doctype html>
           if (!hay.includes(q)) return false;
         }
         return true;
+      });
+
+      const mode = appState.sortBy || "importance";
+      return filtered.sort((a, b) => {
+        if (mode === "newest") {
+          return (b.latest_ts || 0) - (a.latest_ts || 0);
+        }
+        if (mode === "outlets") {
+          return (b.source_count || 1) - (a.source_count || 1)
+            || (b.latest_ts || 0) - (a.latest_ts || 0);
+        }
+        const aScore = a.importance_score != null ? a.importance_score : (a.source_count || 1);
+        const bScore = b.importance_score != null ? b.importance_score : (b.source_count || 1);
+        return bScore - aScore
+          || (b.source_count || 1) - (a.source_count || 1)
+          || (b.latest_ts || 0) - (a.latest_ts || 0);
       });
     }
 
@@ -1683,6 +1960,12 @@ HTML_TEMPLATE = r"""<!doctype html>
       const srcBadge = c.source_count > 1
         ? el("span", { class: "badge multi" }, `${c.source_count} outlets`)
         : el("span", { class: "badge" }, c.lead_source || "");
+      const frontpageBadge = (c.frontpage_hits || 0) > 0
+        ? el("span", {
+            class: "badge frontpage",
+            title: `Featured on ${(c.frontpage_sources || []).join(" & ")} front page`,
+          }, "Front page")
+        : null;
       const readBadge = isRead ? el("span", { class: "badge read-tag" }, "✓ Read") : null;
       const ageNode = c.latest_ts ? el("span", {}, relTime(c.latest_ts)) : null;
 
@@ -1726,7 +2009,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       const details = el("details", { class: isRead ? "card is-read" : "card", open: isOpen },
         el("summary", { class: "card-head" },
           el("div", { class: "head-top" },
-            el("div", { class: "badges" }, ...topicBadges, srcBadge, readBadge, ageNode),
+            el("div", { class: "badges" }, ...topicBadges, frontpageBadge, srcBadge, readBadge, ageNode),
             el("div", { class: "card-actions" }, readBtn, saveBtn)
           ),
           el("h2", { class: "headline" }, c.title),
@@ -1897,6 +2180,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       showBanner("Token removed from this browser.");
     });
     document.getElementById("searchInput").addEventListener("input", (e) => { appState.query = e.target.value; render(); });
+    document.getElementById("sortSelect").addEventListener("change", (e) => { appState.sortBy = e.target.value; render(); });
     document.getElementById("multiOnly").addEventListener("change", (e) => { appState.multiOnly = e.target.checked; render(); });
     document.getElementById("strictCalm").addEventListener("change", (e) => { appState.strictCalm = e.target.checked; render(); });
     document.getElementById("hideRead").addEventListener("change", (e) => { appState.hideRead = e.target.checked; render(); });
